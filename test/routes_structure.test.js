@@ -13,6 +13,7 @@ import adminRoutes from "../app/routes/admin.js";
 import legalConsentsRoutes from "../app/routes/legal-consents.js";
 import carsRoutes from "../app/routes/cars.js";
 import enterpriseRoutes from "../app/routes/enterprise.js";
+import feedbackRoutes from "../app/routes/feedback.js";
 
 const EXPECTED_API_ENDPOINTS = [
   "POST /api/webhook/:source",
@@ -198,6 +199,16 @@ const EXPECTED_API_ENDPOINTS = [
   "GET /api/admin/accounts/:stripeAccountId",
   "PATCH /api/admin/accounts/:stripeAccountId",
   "DELETE /api/admin/accounts/:stripeAccountId",
+  // Feedback
+  "GET /api/feedback/categories",
+  "GET /api/feedback/mine",
+  "POST /api/feedback/",
+  "GET /api/feedback/",
+  "POST /api/feedback/:id/confirm-resolution",
+  "POST /api/feedback/:id/reject-resolution",
+  "GET /api/feedback/:id",
+  "PATCH /api/feedback/:id/status",
+  "DELETE /api/feedback/:id",
 ];
 
 const KNOWN_API_SUBPREFIXES = [
@@ -219,6 +230,7 @@ const KNOWN_API_SUBPREFIXES = [
   "/legal-consents",
   "/telegram-info",
   "/admin",
+  "/feedback",
 ];
 
 function normalizeRouteKey(method, fullPath) {
@@ -321,7 +333,7 @@ describe("Estructura Modular de Rutas (app/routes/)", () => {
     await rabbitmq.close();
   });
 
-  it("debe registrar exactamente los 170 endpoints /api/* esperados sin duplicados ni omisiones", () => {
+  it("debe registrar exactamente los 179 endpoints /api/* esperados sin duplicados ni omisiones", () => {
     const actualRoutes = [
       ...extractRoutesFromRouter(webhookRoutes, "/api/webhook"),
       ...extractRoutesFromRouter(apiRoutes, "/api"),
@@ -349,7 +361,7 @@ describe("Estructura Modular de Rutas (app/routes/)", () => {
       [],
       `Se encontraron rutas inesperadas: ${unexpected.join(", ")}`,
     );
-    assert.equal(normalizedActual.length, 170);
+    assert.equal(normalizedActual.length, 179);
   });
 
   it("debe mantener las rutas estáticas antes que las parametrizadas en cada router", () => {
@@ -396,6 +408,15 @@ describe("Estructura Modular de Rutas (app/routes/)", () => {
     assert.ok(
       entOrder.indexOf("GET /invitations/validate") <
         entOrder.indexOf("GET /:enterpriseId/invitations"),
+    );
+
+    const feedbackOrder = getOrderedRoutePaths(feedbackRoutes);
+    assert.ok(
+      feedbackOrder.indexOf("GET /categories") <
+        feedbackOrder.indexOf("GET /:id"),
+    );
+    assert.ok(
+      feedbackOrder.indexOf("GET /mine") < feedbackOrder.indexOf("GET /:id"),
     );
   });
 

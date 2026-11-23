@@ -65,3 +65,25 @@ export const pushLimiter = rateLimit({
     message: "Límite de envío de notificaciones push alcanzado.",
   },
 });
+
+/**
+ * Limitador para envío de feedback de usuarios y organizaciones.
+ * Previene bombardeo de sugerencias, spam y saturación en la base de datos.
+ */
+export const feedbackLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutos
+  max: 5, // Máximo 5 peticiones por ventana
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => {
+    if (req.user?.id) return `fb_usr_${req.user.id}`;
+    if (req.enterprise?.id) return `fb_ent_${req.enterprise.id}`;
+    return ipKeyGenerator(req.ip);
+  },
+  message: {
+    status: "Error",
+    code: "FEEDBACK_RATE_LIMIT",
+    message:
+      "Has superado el límite de envíos de feedback. Por favor, espera 15 minutos antes de enviar un nuevo comentario.",
+  },
+});

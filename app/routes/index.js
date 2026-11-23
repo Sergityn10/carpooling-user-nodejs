@@ -18,6 +18,7 @@ import suggestionsRoutes from "./suggestions.js";
 import legalConsentsRoutes from "./legal-consents.js";
 import telegramInfoRoutes from "./telegram-info.js";
 import adminRoutes from "./admin.js";
+import feedbackRoutes from "./feedback.js";
 
 const router = Router();
 
@@ -45,5 +46,6 @@ router.use("/suggestions", suggestionsRoutes);
 router.use("/legal-consents", legalConsentsRoutes);
 router.use("/telegram-info", telegramInfoRoutes);
 router.use("/admin", adminRoutes);
+router.use("/feedback", feedbackRoutes);
 
 export default router;

@@ -23,7 +23,20 @@ export function validateRequest(schema, source = "body") {
     }
 
     // Sobrescribir con los datos tipados y saneados por Zod
-    req[source] = result.data;
+    if (source === "query") {
+      try {
+        req.query = result.data;
+      } catch {
+        Object.defineProperty(req, "query", {
+          value: result.data,
+          writable: true,
+          configurable: true,
+          enumerable: true,
+        });
+      }
+    } else {
+      req[source] = result.data;
+    }
     return next();
   };
 }
