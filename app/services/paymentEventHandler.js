@@ -3,6 +3,11 @@ import dotenv from "dotenv";
 import prisma from "../lib/prisma.js";
 import { eventBus } from "./eventBus.js";
 import rabbitmqConsumer from "../lib/rabbitmqConsumer.js";
+import {
+  getReservaPaymentMode,
+  reservaPaymentIntentOptions,
+  reservaPaymentModeMetadata,
+} from "../services/reservaPaymentService.js";
 
 dotenv.config();
 
@@ -224,8 +229,14 @@ async function handleReservaPaymentRequired(event) {
     pricing,
   });
 
+  const reservaPayment = await getReservaPaymentMode({
+    tripId: trayecto_id,
+    tripDate: payment?.trip_date,
+  });
+
   const sharedMetadata = {
     type: "reserva",
+    ...reservaPaymentModeMetadata(reservaPayment),
     id_user: String(user_id),
     id_reserva: String(id_reserva),
     sender_account: String(sender.stripe_account ?? ""),
@@ -259,16 +270,12 @@ async function handleReservaPaymentRequired(event) {
         },
       ],
       payment_intent_data: {
-        application_fee_amount: pricing.application_fee_cents,
-        capture_method: "manual",
-        payment_method_options: {
-          card: {
-            request_extended_authorization: "if_available",
-          },
-        },
-        transfer_data: {
-          destination: recipient.stripe_account,
-        },
+        ...reservaPaymentIntentOptions({
+          pricing,
+          destinationAccount: recipient.stripe_account,
+          escrow: reservaPayment.escrow,
+          idReserva: id_reserva,
+        }),
         metadata: sharedMetadata,
       },
       metadata: sharedMetadata,
@@ -530,8 +537,14 @@ async function handleReservaPaymentResume(event) {
 
   const pricing = calculateTotalPrice(netPriceCents);
 
+  const reservaPayment = await getReservaPaymentMode({
+    tripId: trayecto_id,
+    tripDate: payment?.trip_date,
+  });
+
   const sharedMetadata = {
     type: "reserva",
+    ...reservaPaymentModeMetadata(reservaPayment),
     id_user: String(user_id),
     id_reserva: String(id_reserva),
     sender_account: String(sender.stripe_account ?? ""),
@@ -567,16 +580,12 @@ async function handleReservaPaymentResume(event) {
         },
       ],
       payment_intent_data: {
-        application_fee_amount: pricing.application_fee_cents,
-        capture_method: "manual",
-        payment_method_options: {
-          card: {
-            request_extended_authorization: "if_available",
-          },
-        },
-        transfer_data: {
-          destination: destinationAccount,
-        },
+        ...reservaPaymentIntentOptions({
+          pricing,
+          destinationAccount: destinationAccount,
+          escrow: reservaPayment.escrow,
+          idReserva: id_reserva,
+        }),
         metadata: sharedMetadata,
       },
       metadata: sharedMetadata,

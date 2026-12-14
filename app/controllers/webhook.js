@@ -34,7 +34,6 @@ function isLikelyStripeWebhookRequest(req) {
 }
 
 function getStripeSignatureHeader(req) {
-  console.log(req.headers);
   return (
     req.headers?.["stripe-signature"] ||
     req.headers?.["Stripe-Signature"] ||
@@ -55,6 +54,14 @@ function parseStripeEventFromRequest(req) {
   }
 
   if (!webhookSecret || !signature) {
+    // En producción nunca se aceptan eventos sin firma: cualquiera podría
+    // enviar un payment_intent.canceled falso y anular reservas.
+    // Si hay secreto configurado, toda petición real de Stripe viene firmada.
+    if (process.env.NODE_ENV === "production" || webhookSecret) {
+      throw new WebhookSignatureError(
+        "Missing Stripe webhook secret or signature",
+      );
+    }
     // Can't verify, but still parse (useful for local debugging)
     try {
       return {
@@ -66,13 +73,19 @@ function parseStripeEventFromRequest(req) {
     }
   }
 
-  const event = stripe.webhooks.constructEvent(
-    req.body,
-    signature,
-    webhookSecret,
-  );
-  return { event, verified: true };
+  try {
+    const event = stripe.webhooks.constructEvent(
+      req.body,
+      signature,
+      webhookSecret,
+    );
+    return { event, verified: true };
+  } catch (err) {
+    throw new WebhookSignatureError(err?.message ?? "Invalid signature");
+  }
 }
+
+class WebhookSignatureError extends Error {}
 
 async function createEvent(req, res) {
   const { source } = req.params;
@@ -82,10 +95,30 @@ async function createEvent(req, res) {
   let parsedBody = req.body;
 
   if (source === "stripe" && isLikelyStripeWebhookRequest(req)) {
-    const parsed = parseStripeEventFromRequest(req);
+    let parsed;
+    try {
+      parsed = parseStripeEventFromRequest(req);
+    } catch (err) {
+      console.error("[webhook] Rejected Stripe event:", err?.message ?? err);
+      return res
+        .status(400)
+        .send({ status: "Error", message: "Invalid Stripe webhook signature" });
+    }
     stripeEvent = parsed.event;
     verified = parsed.verified;
     parsedBody = stripeEvent;
+  }
+
+  const requireSignature =
+    process.env.NODE_ENV === "production" ||
+    Boolean(
+      process.env.STRIPE_WEBHOOK_SECRET ||
+        process.env.STRIPE_WEBHOOK_SECRET_KEY,
+    );
+  if (source === "stripe" && requireSignature && !verified) {
+    return res
+      .status(400)
+      .send({ status: "Error", message: "Invalid Stripe webhook signature" });
   }
 
   const data = JSON.stringify(parsedBody);
@@ -421,7 +454,9 @@ async function handlePaymentIntentCreated(jsonData) {
     return;
   }
 
-  const amount = Number(paymentIntent?.amount ?? 0) / 100;
+  // La columna amount es Int y el resto del código guarda céntimos.
+  const amount = Math.round(Number(paymentIntent?.amount ?? 0));
+  const amountEuros = amount / 100; // el evento a trayectos sigue en euros
   const currency = String(paymentIntent?.currency ?? "eur").toLowerCase();
   const state = String(paymentIntent?.status ?? "pending");
   const clientSecret = paymentIntent?.client_secret ?? null;
@@ -446,7 +481,7 @@ async function handlePaymentIntentCreated(jsonData) {
     );
     await eventBus.paymentIntentCreated(
       stripePaymentIntentId,
-      amount,
+      amountEuros,
       currency,
       state,
       id_reserva,
@@ -461,7 +496,7 @@ async function handlePaymentIntentCreated(jsonData) {
     );
     await eventBus.paymentIntentCreated(
       stripePaymentIntentId,
-      amount,
+      amountEuros,
       currency,
       state,
       id_reserva,
@@ -487,7 +522,9 @@ async function handlePaymentIntentCreated(jsonData) {
       description: description ?? undefined,
       destination_account: destinationAccount ?? undefined,
       sender_account: senderAccount ?? undefined,
-      state,
+      // No se actualiza state: si este evento llega después de
+      // amount_capturable_updated / checkout.session.completed, haría
+      // retroceder el pago a requires_payment_method.
       client_secret: clientSecret ?? undefined,
       id_reserva: id_reserva ?? undefined,
     },
@@ -547,6 +584,7 @@ async function handlePaymentIntentSucceeded(jsonData) {
     console.log("[webhook] id_reserva from DB:", id_reserva);
   }
   const stripePaymentIntentId = paymentIntent?.id ?? null;
+  const isEscrow = paymentIntent?.metadata?.escrow === "true";
   const currency = String(paymentIntent?.currency ?? "eur").toLowerCase();
   const grossAmountCents = Number(
     paymentIntent?.amount_received ?? paymentIntent?.amount ?? 0,
@@ -795,19 +833,24 @@ async function handlePaymentIntentSucceeded(jsonData) {
         description: `${baseDesc} (pago)`,
       });
 
-      await applyWalletTx({
-        userId: receiverUserId,
-        type: "reservation_revenue",
-        amount: netAmountCents,
-        description: `${baseDesc} (ingreso)`,
-      });
+      // En custodia el dinero se queda en la plataforma hasta que acaba el
+      // viaje: el ingreso del conductor y la comisión se apuntan al liberar
+      // (reservaPaymentService.releaseEscrowPayment).
+      if (!isEscrow) {
+        await applyWalletTx({
+          userId: receiverUserId,
+          type: "reservation_revenue",
+          amount: netAmountCents,
+          description: `${baseDesc} (ingreso)`,
+        });
 
-      await applyWalletTx({
-        userId: platformUserId,
-        type: "commision",
-        amount: commissionAmountCents,
-        description: `${baseDesc} (comisión ${PLATFORM_MARGIN_PERCENT * 100}%)`,
-      });
+        await applyWalletTx({
+          userId: platformUserId,
+          type: "commision",
+          amount: commissionAmountCents,
+          description: `${baseDesc} (comisión ${PLATFORM_MARGIN_PERCENT * 100}%)`,
+        });
+      }
     });
 
     // Notificación en tiempo real vía SSE a los clientes conectados
@@ -823,7 +866,7 @@ async function handlePaymentIntentSucceeded(jsonData) {
         timestamp: new Date().toISOString(),
       });
 
-      sseManager.sendToUser(receiverUserId, "movement.created", {
+      if (!isEscrow) sseManager.sendToUser(receiverUserId, "movement.created", {
         type: "reservation_revenue",
         role: "driver",
         amount_cents: netAmountCents,
@@ -850,7 +893,7 @@ async function handlePaymentIntentSucceeded(jsonData) {
     // Notificación push para dispositivos con app cerrada / segundo plano
     try {
       if (notificationsService?.sendPushNotification) {
-        notificationsService.sendPushNotification({
+        if (!isEscrow) notificationsService.sendPushNotification({
           userId: receiverUserId,
           title: "¡Ingreso recibido!",
           body: `Has recibido ${(netAmountCents / 100).toFixed(2)}€ por tu trayecto.`,
@@ -934,7 +977,7 @@ async function handlePaymentIntentFailed(jsonData) {
 async function handlePaymentIntentCanceled(jsonData) {
   const paymentIntent = jsonData.object;
 
-  await prisma.paymentIntent.update({
+  await prisma.paymentIntent.updateMany({
     where: { stripe_payment_id: paymentIntent.id },
     data: { state: paymentIntent.status },
   });
@@ -1066,15 +1109,7 @@ async function handleCheckoutSessionCompleted(stripeEvent) {
     }
 
     if (paymentIntentId) {
-      try {
-        await prisma.paymentIntent.update({
-          where: { stripe_payment_id: paymentIntentId },
-          data: {
-            state: "checkout_completed",
-            checkout_session_id: checkout_session?.id ?? undefined,
-          },
-        });
-      } catch (_) {}
+      await syncReservaPaymentIntentRow(checkout_session, paymentIntentId);
     }
     return;
   }
@@ -1083,6 +1118,78 @@ async function handleCheckoutSessionCompleted(stripeEvent) {
     "[webhook] checkout.session.completed: type is not reserva or recharge, type =",
     type,
   );
+}
+
+// Estados que no deben retroceder si llega tarde un webhook antiguo.
+const ADVANCED_PI_STATES = [
+  "requires_capture",
+  "checkout_completed",
+  "succeeded",
+  "canceled",
+  "refunded",
+];
+
+/**
+ * Garantiza que existe la fila local del PaymentIntent real de una reserva.
+ *
+ * Desde la API 2022-08-01 el Checkout no crea el PaymentIntent hasta que el
+ * cliente paga, así que al crear la sesión se guarda una fila provisional con
+ * el id de la sesión (cs_...). Aquí se sustituye por el pi_... real, que es el
+ * que usan la captura al finalizar el trayecto y la auto-captura.
+ */
+async function syncReservaPaymentIntentRow(checkoutSession, paymentIntentId) {
+  const sessionId = checkoutSession?.id ?? null;
+  const metadata = checkoutSession?.metadata ?? {};
+
+  if (sessionId) {
+    const placeholders = await prisma.paymentIntent.findMany({
+      where: {
+        checkout_session_id: sessionId,
+        stripe_payment_id: { not: paymentIntentId },
+      },
+      select: { stripe_payment_id: true },
+    });
+    for (const row of placeholders) {
+      try {
+        await prisma.paymentIntent.delete({
+          where: { stripe_payment_id: row.stripe_payment_id },
+        });
+      } catch (_) {
+        await prisma.paymentIntent.update({
+          where: { stripe_payment_id: row.stripe_payment_id },
+          data: { checkout_session_id: null, state: "superseded" },
+        });
+      }
+    }
+  }
+
+  const existing = await prisma.paymentIntent.findUnique({
+    where: { stripe_payment_id: paymentIntentId },
+    select: { state: true },
+  });
+  const keepState =
+    existing && ADVANCED_PI_STATES.includes(existing.state)
+      ? existing.state
+      : "checkout_completed";
+
+  await prisma.paymentIntent.upsert({
+    where: { stripe_payment_id: paymentIntentId },
+    create: {
+      stripe_payment_id: paymentIntentId,
+      amount: Math.round(Number(checkoutSession?.amount_total ?? 0)),
+      currency: String(checkoutSession?.currency ?? "eur").toLowerCase(),
+      destination_account: metadata.destination_account || null,
+      sender_account: metadata.sender_account || null,
+      state: "checkout_completed",
+      checkout_session_id: sessionId,
+      id_reserva: metadata.id_reserva ? String(metadata.id_reserva) : null,
+    },
+    update: {
+      state: keepState,
+      checkout_session_id: sessionId ?? undefined,
+      id_reserva: metadata.id_reserva ? String(metadata.id_reserva) : undefined,
+    },
+  });
 }
 
 async function handleCheckoutSessionExpired(jsonData) {

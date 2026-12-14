@@ -11,6 +11,14 @@ import AppError from "../utils/appError.js";
 import catchAsync from "../utils/catchAsync.js";
 import parseUTCDate from "../utils/parseUTCDate.js";
 import { cacheService } from "../services/cacheService.js";
+import {
+  getReservaPaymentMode,
+  reservaPaymentIntentOptions,
+  reservaPaymentModeMetadata,
+  releaseEscrowPayment,
+  refundReservaPayment,
+  isEscrowPaymentIntent,
+} from "../services/reservaPaymentService.js";
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
 
 const STRIPE_PERCENT = parseFloat(process.env.STRIPE_FEE_PERCENT ?? "0.015");
@@ -237,6 +245,10 @@ const createCheckoutPaymentIntent = catchAsync(async (req, res, next) => {
     `${myOrigin}/api/payment/stripe-redirect?target=${encodeURIComponent(deepLink)}`;
 
   const pricing = calculateTotalPrice(amount);
+  const reservaPayment = await getReservaPaymentMode({
+    tripId: trayectoId,
+    tripDate: req.body?.trip_date ?? req.body?.metadata?.trip_date,
+  });
 
   const checkout_session = await stripe.checkout.sessions.create({
     customer: sender.stripe_customer_account,
@@ -255,18 +267,15 @@ const createCheckoutPaymentIntent = catchAsync(async (req, res, next) => {
       },
     ],
     payment_intent_data: {
-      application_fee_amount: pricing.application_fee_cents,
-      capture_method: "manual",
-      payment_method_options: {
-        card: {
-          request_extended_authorization: "if_available",
-        },
-      },
-      transfer_data: {
-        destination: recipient.stripe_account,
-      },
+      ...reservaPaymentIntentOptions({
+        pricing,
+        destinationAccount: recipient.stripe_account,
+        escrow: reservaPayment.escrow,
+        idReserva: id_reserva,
+      }),
       metadata: {
         type: "reserva",
+        ...reservaPaymentModeMetadata(reservaPayment),
         id_user: String(user.id),
         id_reserva: String(id_reserva || ""),
         sender_account: String(sender.stripe_account ?? ""),
@@ -446,6 +455,7 @@ const resumeCheckoutPaymentIntent = catchAsync(async (req, res, next) => {
     ? parseInt(paymentIntent.metadata.net_price_cents, 10)
     : amount;
   const pricing = calculateTotalPrice(netPriceCents);
+  const reservaPayment = await getReservaPaymentMode({ tripId: trayectoId });
 
   const checkout_session = await stripe.checkout.sessions.create({
     customer: sender.stripe_customer_account,
@@ -465,18 +475,15 @@ const resumeCheckoutPaymentIntent = catchAsync(async (req, res, next) => {
       },
     ],
     payment_intent_data: {
-      application_fee_amount: pricing.application_fee_cents,
-      capture_method: "manual",
-      payment_method_options: {
-        card: {
-          request_extended_authorization: "if_available",
-        },
-      },
-      transfer_data: {
-        destination: destinationAccount,
-      },
+      ...reservaPaymentIntentOptions({
+        pricing,
+        destinationAccount: destinationAccount,
+        escrow: reservaPayment.escrow,
+        idReserva: id_reserva,
+      }),
       metadata: {
         type: "reserva",
+        ...reservaPaymentModeMetadata(reservaPayment),
         id_user: String(user.id),
         id_reserva: String(id_reserva),
         sender_account: String(sender.stripe_account ?? ""),
@@ -1508,10 +1515,13 @@ const captureTripPayments = catchAsync(async (req, res, next) => {
     });
   }
 
+  // El estado local puede ir por detrás de Stripe (webhooks desordenados):
+  // se revisan todos los pagos reales no terminales y se decide con Stripe.
   const paymentIntents = await prisma.paymentIntent.findMany({
     where: {
       id_reserva: { in: reservaIds },
-      state: { in: ["requires_capture", "checkout_completed"] },
+      stripe_payment_id: { startsWith: "pi_" },
+      state: { notIn: ["canceled", "refunded", "superseded"] },
     },
     select: {
       stripe_payment_id: true,
@@ -1529,7 +1539,32 @@ const captureTripPayments = catchAsync(async (req, res, next) => {
     try {
       const stripePI = await stripe.paymentIntents.retrieve(
         pi.stripe_payment_id,
+        { expand: ["latest_charge"] },
       );
+
+      // Reserva cobrada en custodia: el viaje ha terminado, se transfiere
+      // la parte del conductor.
+      if (stripePI.status === "succeeded" && isEscrowPaymentIntent(stripePI)) {
+        const release = await releaseEscrowPayment(stripePI);
+        if (release.released || release.reason === "already_released") {
+          captured.push({
+            payment_intent_id: pi.stripe_payment_id,
+            id_reserva: pi.id_reserva,
+            status: "succeeded",
+            amount: stripePI.amount,
+            note: release.released ? "escrow_released" : "escrow_already_released",
+            transfer_id: release.transfer_id,
+          });
+        } else {
+          skipped.push({
+            payment_intent_id: pi.stripe_payment_id,
+            id_reserva: pi.id_reserva,
+            status: stripePI.status,
+            reason: `escrow_not_released_${release.reason}`,
+          });
+        }
+        continue;
+      }
 
       if (stripePI.status === "succeeded") {
         captured.push({
@@ -1563,6 +1598,8 @@ const captureTripPayments = catchAsync(async (req, res, next) => {
 
       const capturedPI = await stripe.paymentIntents.capture(
         pi.stripe_payment_id,
+        {},
+        { idempotencyKey: `trip-capture-${pi.stripe_payment_id}` },
       );
 
       await prisma.paymentIntent.update({
@@ -1613,10 +1650,15 @@ const triggerAutoCapture = catchAsync(async (req, res, next) => {
     "../services/autoCaptureService.js"
   );
   const result = await autoCaptureService.runAutoCaptureOnce({ thresholdDays });
+  const { runEscrowReleaseOnce } = await import(
+    "../services/reservaPaymentService.js"
+  );
+  const escrowRelease = await runEscrowReleaseOnce();
   return res.status(200).json({
     status: "Success",
     message: "Auto-capture job executed successfully",
     result,
+    escrowRelease,
   });
 });
 
@@ -1663,11 +1705,9 @@ const cancelPaymentIntent = catchAsync(async (req, res, next) => {
       console.log(
         `[cancelPaymentIntent] El pago ${paymentIntentId} ya está capturado (${currentStatus}). Ejecutando reembolso...`,
       );
-      const refund = await stripe.refunds.create({
-        payment_intent: paymentIntentId,
-        reverse_transfer: true,
-        refund_application_fee: true,
-      });
+      // Destination charge: revierte transferencia y comisión.
+      // Custodia: reembolso simple (y revierte la transferencia si ya se liberó).
+      const refund = await refundReservaPayment(current);
 
       await prisma.paymentIntent.update({
         where: { stripe_payment_id: paymentIntentId },
@@ -2496,6 +2536,9 @@ const getPaymentIntentCheckoutLink = catchAsync(async (req, res, next) => {
     ? parseInt(paymentIntent.metadata.net_price_cents, 10)
     : paymentIntent.amount;
   const pricing = calculateTotalPrice(netPriceCents);
+  const reservaPayment = await getReservaPaymentMode({
+    tripId: paymentIntent?.metadata?.id_trayecto,
+  });
 
   const newCheckoutSession = await stripe.checkout.sessions.create({
     customer: sender.stripe_customer_account,
@@ -2515,18 +2558,15 @@ const getPaymentIntentCheckoutLink = catchAsync(async (req, res, next) => {
       },
     ],
     payment_intent_data: {
-      application_fee_amount: pricing.application_fee_cents,
-      capture_method: "manual",
-      payment_method_options: {
-        card: {
-          request_extended_authorization: "if_available",
-        },
-      },
-      transfer_data: {
-        destination: destinationAccount,
-      },
+      ...reservaPaymentIntentOptions({
+        pricing,
+        destinationAccount: destinationAccount,
+        escrow: reservaPayment.escrow,
+        idReserva: id_reserva,
+      }),
       metadata: {
         type: "reserva",
+        ...reservaPaymentModeMetadata(reservaPayment),
         id_user: String(user.id),
         id_reserva: String(id_reserva),
         sender_account: String(sender.stripe_account ?? ""),

@@ -3,6 +3,11 @@ import dotenv from "dotenv";
 import prisma from "../lib/prisma.js";
 import { eventBus } from "./eventBus.js";
 import { cacheService } from "./cacheService.js";
+import {
+  shouldAutoCapture,
+  getSafetyMarginHours,
+} from "../utils/stripeAuthWindow.js";
+import { runEscrowReleaseOnce } from "./reservaPaymentService.js";
 
 dotenv.config();
 
@@ -20,85 +25,98 @@ const DEFAULT_INTERVAL_MS = parseInt(
 let timerId = null;
 
 /**
- * Ejecuta una pasada de captura automática para PaymentIntents que se aproximan
- * a la ventana de expiración de 7 días de Stripe.
+ * Ejecuta una pasada de captura automática para PaymentIntents cuya
+ * preautorización está a punto de caducar en Stripe.
+ *
+ * Stripe es la fuente de verdad: se consultan directamente los PaymentIntents
+ * en requires_capture en lugar de depender del estado local, que puede estar
+ * desfasado o no existir (los webhooks llegan sin orden garantizado y, desde la
+ * API 2022-08-01, el Checkout no crea el PaymentIntent hasta que se paga).
  */
 async function runAutoCaptureOnce({
   thresholdDays = DEFAULT_THRESHOLD_DAYS,
+  safetyMarginHours = getSafetyMarginHours(),
 } = {}) {
-  const thresholdDate = new Date(
-    Date.now() - thresholdDays * 24 * 60 * 60 * 1000,
-  );
-
   console.log(
-    `[autoCaptureService] Buscando preautorizaciones anteriores a ${thresholdDate.toISOString()} (umbral: ${thresholdDays} días)...`,
-  );
-
-  // Buscar pagos en estado de preautorización que lleven >= thresholdDays sin capturar
-  const pendingIntents = await prisma.paymentIntent.findMany({
-    where: {
-      state: { in: ["requires_capture", "checkout_completed"] },
-      created_at: { lte: thresholdDate },
-    },
-    orderBy: { created_at: "asc" },
-  });
-
-  console.log(
-    `[autoCaptureService] Encontrados ${pendingIntents.length} pagos pendientes de auto-captura.`,
+    `[autoCaptureService] Revisando preautorizaciones (umbral: ${thresholdDays} días, margen: ${safetyMarginHours} h)...`,
   );
 
   const results = {
-    total: pendingIntents.length,
+    total: 0,
     captured: [],
     alreadyCaptured: [],
     canceledOrExpired: [],
+    notYetDue: [],
     errors: [],
   };
 
-  for (const pi of pendingIntents) {
-    try {
-      const stripePI = await stripe.paymentIntents.retrieve(
-        pi.stripe_payment_id,
-      );
+  const candidates = [];
+  for await (const stripePI of stripe.paymentIntents.search({
+    query: "status:'requires_capture'",
+    limit: 100,
+  })) {
+    candidates.push(stripePI);
+  }
+  results.total = candidates.length;
 
-      // Si ya fue capturado en Stripe, sincronizar BD local
-      if (stripePI.status === "succeeded") {
-        await prisma.paymentIntent.update({
-          where: { stripe_payment_id: pi.stripe_payment_id },
-          data: { state: "succeeded" },
-        });
+  console.log(
+    `[autoCaptureService] ${candidates.length} pagos en requires_capture en Stripe.`,
+  );
+
+  for (const searchResult of candidates) {
+    let stripePI = searchResult;
+    const pi = {
+      stripe_payment_id: stripePI.id,
+      id_reserva: stripePI.metadata?.id_reserva || null,
+      amount: stripePI.amount,
+      destination_account: null,
+    };
+
+    try {
+      const localRow = await prisma.paymentIntent.findUnique({
+        where: { stripe_payment_id: stripePI.id },
+      });
+      pi.id_reserva = pi.id_reserva || localRow?.id_reserva || null;
+      pi.destination_account = localRow?.destination_account ?? null;
+
+      // Solo pagos de esta aplicación (reservas o registrados en BD).
+      if (!pi.id_reserva && !localRow) continue;
+
+      // La búsqueda de Stripe es eventualmente consistente: releer el pago
+      // (con el cargo expandido para conocer capture_before).
+      stripePI = await stripe.paymentIntents.retrieve(searchResult.id, {
+        expand: ["latest_charge"],
+      });
+      if (stripePI.status !== "requires_capture") {
         results.alreadyCaptured.push({
           payment_intent_id: pi.stripe_payment_id,
           id_reserva: pi.id_reserva,
+          status: stripePI.status,
         });
         continue;
       }
 
-      // Si caducó o fue cancelado por Stripe
-      if (stripePI.status === "canceled") {
-        await prisma.paymentIntent.update({
-          where: { stripe_payment_id: pi.stripe_payment_id },
-          data: { state: "canceled" },
-        });
-        results.canceledOrExpired.push({
+      if (!shouldAutoCapture(stripePI, { thresholdDays, safetyMarginHours })) {
+        results.notYetDue.push({
           payment_intent_id: pi.stripe_payment_id,
           id_reserva: pi.id_reserva,
-          reason: stripePI.cancellation_reason ?? "abandoned",
         });
         continue;
       }
 
-      // Si está en requires_capture, capturar inmediatamente
-      if (stripePI.status === "requires_capture") {
+      // La autorización está a punto de caducar: capturar ya.
+      {
         console.log(
           `[autoCaptureService] Capturando automáticamente ${pi.stripe_payment_id} para reserva ${pi.id_reserva}...`,
         );
 
         const capturedPI = await stripe.paymentIntents.capture(
           pi.stripe_payment_id,
+          {},
+          { idempotencyKey: `autocapture-${pi.stripe_payment_id}` },
         );
 
-        await prisma.paymentIntent.update({
+        await prisma.paymentIntent.updateMany({
           where: { stripe_payment_id: pi.stripe_payment_id },
           data: { state: String(capturedPI.status) },
         });
@@ -188,7 +206,7 @@ async function runAutoCaptureOnce({
   }
 
   console.log(
-    `[autoCaptureService] Pasada finalizada. Capturados: ${results.captured.length}, Previamente capturados: ${results.alreadyCaptured.length}, Cancelados/Expirados: ${results.canceledOrExpired.length}, Errores: ${results.errors.length}`,
+    `[autoCaptureService] Pasada finalizada. Capturados: ${results.captured.length}, Previamente capturados: ${results.alreadyCaptured.length}, Cancelados/Expirados: ${results.canceledOrExpired.length}, Aún en plazo: ${results.notYetDue.length}, Errores: ${results.errors.length}`,
   );
 
   return results;
@@ -201,6 +219,11 @@ function startAutoCaptureJob({
   intervalMs = DEFAULT_INTERVAL_MS,
   thresholdDays = DEFAULT_THRESHOLD_DAYS,
 } = {}) {
+  if (process.env.STRIPE_AUTOCAPTURE_ENABLED === "false") {
+    console.log("[autoCaptureService] Worker desactivado (STRIPE_AUTOCAPTURE_ENABLED=false)");
+    return;
+  }
+
   if (timerId) {
     clearInterval(timerId);
   }
@@ -217,12 +240,24 @@ function startAutoCaptureJob({
         err?.message ?? err,
       );
     });
+    runEscrowReleaseOnce().catch((err) => {
+      console.error(
+        "[autoCaptureService] Error en primera liberación de custodia:",
+        err?.message ?? err,
+      );
+    });
   }, 10000);
 
   timerId = setInterval(() => {
     runAutoCaptureOnce({ thresholdDays }).catch((err) => {
       console.error(
         "[autoCaptureService] Error en ciclo de auto-captura:",
+        err?.message ?? err,
+      );
+    });
+    runEscrowReleaseOnce().catch((err) => {
+      console.error(
+        "[autoCaptureService] Error en ciclo de liberación de custodia:",
         err?.message ?? err,
       );
     });
@@ -242,6 +277,7 @@ function stopAutoCaptureJob() {
 }
 
 export const autoCaptureService = {
+  shouldAutoCapture,
   runAutoCaptureOnce,
   startAutoCaptureJob,
   stopAutoCaptureJob,

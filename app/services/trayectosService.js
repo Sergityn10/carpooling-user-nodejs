@@ -230,6 +230,22 @@ async function getTripById(travelId, adminToken) {
   }
 }
 
+/**
+ * Fecha/hora de salida del trayecto (Date) o null si no se puede obtener.
+ */
+async function getTripAsService(travelId) {
+  if (!travelId) return null;
+  return getTripById(String(travelId), generateServiceToken());
+}
+
+async function getTripDate(travelId) {
+  if (!travelId) return null;
+  const trip = await getTripAsService(travelId);
+  const raw = trip?.hora ?? trip?.trayecto?.hora ?? null;
+  const date = raw ? new Date(raw) : null;
+  return date && Number.isFinite(date.getTime()) ? date : null;
+}
+
 async function getCAEReportsSummary(adminToken) {
   try {
     const response = await fetch(
@@ -478,6 +494,8 @@ async function getDriverStats(userId, userToken) {
 }
 
 export const trayectosService = {
+  getTripDate,
+  getTripAsService,
   updateReservaStatus,
   confirmReservaSuccess,
   cancelReserva,
