@@ -52,13 +52,49 @@ async function carDeleted(carId, userId) {
   });
 }
 
-async function platformEventCreated(eventId, name, companyId, uniqueCode) {
-  await rabbitmq.publish("platform_event.created", {
+/**
+ * Fallback en proceso para las alertas de eventos: si RabbitMQ no acepta el
+ * mensaje, el listener no lo recibirá, así que se procesa aquí sin bloquear
+ * la respuesta HTTP. La idempotencia del listener evita duplicados.
+ */
+function runEventAlertsFallback(ref) {
+  setImmediate(async () => {
+    try {
+      const { handleEventPublished } = await import(
+        "../listeners/eventAlertsListener.js"
+      );
+      await handleEventPublished(ref);
+    } catch (error) {
+      console.error(
+        "[eventBus] Fallback de alertas de eventos falló:",
+        error?.message ?? error,
+      );
+    }
+  });
+}
+
+async function platformEventCreated(
+  eventId,
+  name,
+  companyId,
+  uniqueCode,
+  createdBy = null,
+) {
+  const published = await rabbitmq.publish("platform_event.created", {
     event_id: eventId,
     name,
     company_id: companyId,
     unique_code: uniqueCode,
+    created_by: createdBy,
   });
+  if (!published) {
+    runEventAlertsFallback({
+      kind: "platform_event",
+      eventId,
+      excludeUserId: createdBy,
+    });
+  }
+  return published;
 }
 
 async function platformEventUpdated(eventId, fields) {
@@ -243,18 +279,27 @@ async function enterpriseServiceEventCreated(
   enterpriseId,
   title,
 ) {
-  await rabbitmq.publish("enterprise_service_event.created", {
+  const published = await rabbitmq.publish("enterprise_service_event.created", {
     service_event_id: serviceEventId,
     enterprise_id: enterpriseId,
     title,
   });
+  if (!published) {
+    runEventAlertsFallback({ kind: "service_event", eventId: serviceEventId });
+  }
+  return published;
 }
 
 async function enterpriseServiceEventUpdated(serviceEventId, fields) {
-  await rabbitmq.publish("enterprise_service_event.updated", {
+  const published = await rabbitmq.publish("enterprise_service_event.updated", {
     service_event_id: serviceEventId,
     ...fields,
   });
+  // Paso de borrador a publicado: puede disparar alertas (el listener filtra el estado)
+  if (!published && ["requested", "approved"].includes(fields?.status)) {
+    runEventAlertsFallback({ kind: "service_event", eventId: serviceEventId });
+  }
+  return published;
 }
 
 async function enterpriseServiceEventDeleted(serviceEventId) {
@@ -331,6 +376,27 @@ async function enterpriseMemberInvited(
   await rabbitmq.publish("enterprise.member.invited", eventPayload);
 }
 
+/**
+ * Publica `enterprise.created` cuando se da de alta una nueva organización.
+ * @param {object} enterprise Registro Prisma de la organización recién creada
+ * @param {"email"|"google"|"admin"} registrationMethod Vía por la que se creó
+ */
+async function enterpriseCreated(enterprise, registrationMethod) {
+  await rabbitmq.publish("enterprise.created", {
+    enterprise_id: enterprise.id,
+    name: enterprise.name,
+    email: enterprise.email,
+    cif: enterprise.cif ?? null,
+    sector: enterprise.sector ?? null,
+    city: enterprise.city ?? null,
+    employee_count: enterprise.employee_count ?? null,
+    contact_person: enterprise.contact_person ?? null,
+    verified: enterprise.verified ?? null,
+    registration_method: registrationMethod,
+    created_at: enterprise.created_at ?? new Date().toISOString(),
+  });
+}
+
 async function enterpriseMemberJoined(enterpriseId, userId, role) {
   await rabbitmq.publish("enterprise.member.joined", {
     enterprise_id: enterpriseId,
@@ -385,6 +451,7 @@ export const eventBus = {
   suggestionAccepted,
   walletConfigUpdated,
   enterpriseMemberInvited,
+  enterpriseCreated,
   enterpriseMemberJoined,
   enterpriseMemberRemoved,
   enterpriseMemberRoleChanged,

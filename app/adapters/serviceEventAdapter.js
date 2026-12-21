@@ -99,6 +99,9 @@ export function mapServiceEventToStandardEvent(se, distanceKm = null) {
     ...(resolvedDistance !== undefined ? { distance_km: resolvedDistance } : {}),
     event_type: "service_event",
     is_corporate: true,
+    visibility: se.visibility || "PUBLIC",
+    // El slug solo se expone en eventos públicos; el share_token nunca sale por aquí
+    slug: se.visibility === "PRIVATE" ? null : se.slug || null,
     status: se.status || "requested",
     created_at: se.created_at,
     updated_at: se.updated_at,

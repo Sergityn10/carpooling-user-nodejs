@@ -20,6 +20,12 @@ const attendeesField = z
     return Number.isNaN(num) || num < 0 ? null : num;
   });
 
+const visibilityField = z
+  .string()
+  .optional()
+  .transform((v) => (v == null ? undefined : String(v).trim().toUpperCase()))
+  .pipe(z.enum(["PUBLIC", "PRIVATE"]).optional());
+
 const ServiceEventSchema = z.object({
   id: z.union([z.string(), z.number()]).optional(),
   enterprise_id: z.union([z.string(), z.number()]).optional(),
@@ -76,6 +82,7 @@ const ServiceEventSchemaCreate = z
     attendees_estimate: attendeesField,
     max_attendees: attendeesField,
     asistentes: attendeesField,
+    visibility: visibilityField,
   })
   .transform((data) => {
     const result = { ...data };
@@ -120,6 +127,7 @@ const ServiceEventSchemaCreate = z
       venue_name: z.string().max(255).nullable().optional(),
       city: z.string().max(120).nullable().optional(),
       attendees_estimate: attendeesField,
+      visibility: z.enum(["PUBLIC", "PRIVATE"]).default("PUBLIC"),
     })
   );
 
@@ -162,9 +170,11 @@ const ServiceEventSchemaPartial = z
     asistentes: attendeesField,
     notes: z.string().max(5000).nullable().optional(),
     image: z.string().nullable().optional(),
+    visibility: visibilityField,
   })
   .transform((data) => {
     const result = { ...data };
+    if (result.visibility === undefined) delete result.visibility;
     if (result.name && !result.title) result.title = result.name;
     if (result.location && !result.address_line1)
       result.address_line1 = result.location;

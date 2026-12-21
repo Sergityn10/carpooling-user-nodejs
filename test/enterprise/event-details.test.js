@@ -124,9 +124,11 @@ describe("Endpoint de Detalles de Evento (GET /api/events/:id) - Arquitectura De
         },
       ];
 
+      // Usuario registrado: los anónimos (modo invitado) no ven la lista de
+      // asistentes, ver el test "visitantes anónimos" más abajo.
       const req = {
         params: { id: "ev-uuid-101" },
-        user: null,
+        user: { id: "usr-uuid-3", role: { name: "user" } },
         enterprise: null,
       };
 
@@ -155,6 +157,41 @@ describe("Endpoint de Detalles de Evento (GET /api/events/:id) - Arquitectura De
   });
 
   describe("2. Privacidad de Datos y Control de Acceso Organizacional", () => {
+    test("visitantes anónimos (modo invitado) solo ven el total de asistentes, sin identidades", async () => {
+      const originalCount = prisma.eventParticipant.count;
+      let findManyCalled = false;
+      prisma.platformEvent.findUnique = async () => mockPlatformEvent;
+      prisma.eventParticipant.count = async () => 2;
+      prisma.eventParticipant.findMany = async () => {
+        findManyCalled = true;
+        return [];
+      };
+
+      try {
+        const req = {
+          params: { id: "ev-uuid-101" },
+          user: null,
+          enterprise: null,
+        };
+
+        const mock = createMockResponse();
+        await events.getEventById(req, mock.res, () => {});
+        const { statusCode, body } = mock.getResult();
+
+        assert.equal(statusCode, 200);
+        assert.equal(body.event.name, "Festival de la Movilidad Sostenible");
+        assert.equal(body.total_participants, 2);
+        assert.equal(body.event.total_participants, 2);
+        assert.deepEqual(body.participants, []);
+        assert.deepEqual(body.event.participants, []);
+        assert.equal(findManyCalled, false, "No debe consultar los datos de los asistentes");
+        assert.equal(body.event.enterprise.email, undefined);
+        assert.equal(body.event.enterprise.phone, undefined);
+      } finally {
+        prisma.eventParticipant.count = originalCount;
+      }
+    });
+
     test("usuarios anónimos o no organizadores NO deben ver email ni teléfono de los participantes", async () => {
       prisma.platformEvent.findUnique = async () => mockPlatformEvent;
       prisma.eventParticipant.findMany = async () => [

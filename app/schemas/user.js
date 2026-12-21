@@ -104,3 +104,22 @@ export const UserSchemas = {
   validateUserSchemaPartial,
   validateRegisterSchema,
 };
+
+/**
+ * Máximo de usuarios por petición en POST /api/users/public/batch.
+ * Es un endpoint sin sesión: el tope evita volcados masivos de perfiles
+ * y consultas IN (...) arbitrariamente grandes.
+ */
+export const PUBLIC_USERS_BATCH_MAX = 50;
+
+export const publicUsersBatchSchema = z.object({
+  ids: z
+    .array(z.string().trim().min(1).max(36), {
+      message: "ids debe ser una lista de identificadores de usuario.",
+    })
+    .min(1, "ids debe contener al menos un identificador.")
+    .max(
+      PUBLIC_USERS_BATCH_MAX,
+      `Como máximo ${PUBLIC_USERS_BATCH_MAX} usuarios por petición.`,
+    ),
+});

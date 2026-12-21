@@ -106,6 +106,8 @@ async function handleGoogleAuthentication(idToken, consents, req, res, next) {
         },
         include: { role: true },
       });
+      // Aviso al administrador (Telegram) vía carpooling-notifications
+      eventBus.enterpriseCreated(rawEnterprise, "google").catch(() => {});
     }
 
     const domainEnterprise =

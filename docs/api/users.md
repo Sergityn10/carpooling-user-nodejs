@@ -351,7 +351,7 @@ Indica si el usuario tiene todo configurado para recibir ganancias:
 
 **URL:** `GET /api/users/unique-by-location`
 
-**Autenticación:** No requerida.
+**Autenticación:** Requerida (`isLoged`). Lista usuarios por ciudad y consume cuota de Google Maps, así que no está disponible sin sesión.
 
 **Descripción:** Geocodifica una ubicación usando Google Maps, extrae la ciudad y devuelve los usuarios únicos que tienen esa ciudad asignada. Útil para mostrar usuarios disponibles en una zona.
 
@@ -432,7 +432,7 @@ Indica si el usuario tiene todo configurado para recibir ganancias:
 
 **URL:** `POST /api/users/public/batch`
 
-**Autenticación:** No requerida.
+**Autenticación:** No requerida. Máximo **50** `ids` por petición (`400 VALIDATION_ERROR` si se supera).
 
 **Descripción:** Devuelve información pública básica (`id`, `name`, `surname` descifrados, `img_perfil`) para un conjunto de usuarios en una sola petición. Útil para chats y listas.
 
@@ -463,7 +463,9 @@ Indica si el usuario tiene todo configurado para recibir ganancias:
 
 **URL:** `GET /api/users/:id/profile`
 
-**Autenticación:** No requerida.
+**Autenticación:** No requerida (lectura pública / modo invitado, ver [guest-mode.md](../guest-mode.md)). Las peticiones anónimas tienen límite por IP (`PUBLIC_RATE_LIMIT`).
+
+> **Visitantes sin sesión:** la respuesta no incluye `fecha_nacimiento`, `genero`, `ciudad` ni `provincia`.
 
 **Descripción:** Devuelve el perfil público completo de un usuario, incluyendo datos personales públicos, coches (sin matrícula), estadísticas (valoración media, total de comentarios, eventos a los que asiste, viajes realizados y energía generada) y los 5 comentarios más recientes recibidos. Las estadísticas de viajes y energía se obtienen del microservicio de trayectos.
 

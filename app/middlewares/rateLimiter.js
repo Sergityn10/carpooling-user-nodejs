@@ -87,3 +87,26 @@ export const feedbackLimiter = rateLimit({
       "Has superado el límite de envíos de feedback. Por favor, espera 15 minutos antes de enviar un nuevo comentario.",
   },
 });
+
+/**
+ * Limitador para la navegación pública sin sesión (modo invitado).
+ * Solo cuenta las peticiones anónimas, agrupadas por IP (subred en IPv6):
+ * frena el scraping masivo de eventos y perfiles sin penalizar a los
+ * usuarios con sesión, que ya pasan por generalApiLimiter.
+ * Debe montarse después de authorization.tryAuthenticate para que req.user
+ * esté resuelto (ver middlewares/publicAccess.js).
+ */
+export const publicReadLimiter = rateLimit({
+  windowMs: 60 * 1000, // 1 minuto
+  max: Number(process.env.PUBLIC_READ_RATE_LIMIT ?? 60),
+  standardHeaders: true,
+  legacyHeaders: false,
+  skip: (req) => Boolean(req.user || req.enterprise),
+  keyGenerator: (req) => `pub_${ipKeyGenerator(req.ip)}`,
+  message: {
+    status: "Error",
+    code: "PUBLIC_RATE_LIMIT",
+    message:
+      "Has superado el límite de consultas sin sesión. Inicia sesión o espera un minuto para continuar.",
+  },
+});

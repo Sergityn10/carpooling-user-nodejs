@@ -13,6 +13,7 @@ import {
   clearAccessCookie,
 } from "../middlewares/authorization.js";
 import { EnterpriseUser } from "../domain/EnterpriseUser.js";
+import { eventBus } from "../services/eventBus.js";
 import { getUserData } from "../providers/google-auth.js";
 import AppError from "../utils/appError.js";
 import catchAsync from "../utils/catchAsync.js";
@@ -35,6 +36,13 @@ function getFrontendUrl() {
 function getBackendOrigin() {
   let be = process.env.MY_ORIGIN || "http://localhost:4000/";
   return be.endsWith("/") ? be : `${be}/`;
+}
+
+// Duración única del JWT de organización (login, registro, OAuth y validate).
+// Debe ser coherente con la cookie: si el token caduca antes, el panel queda
+// "logado" con un token inválido.
+function getEnterpriseJwtExpiration() {
+  return process.env.ENTERPRISE_JWT_EXPIRATION || "7d";
 }
 
 function getEnterpriseCookieOptions() {
@@ -102,8 +110,11 @@ async function register(req, res) {
       include: { role: true },
     });
 
+    // Aviso al administrador (Telegram) vía carpooling-notifications
+    eventBus.enterpriseCreated(enterprise, "email").catch(() => {});
+
     const domainEntity = new EnterpriseUser(enterprise);
-    const token = domainEntity.generateJwtToken();
+    const token = domainEntity.generateJwtToken(getEnterpriseJwtExpiration());
 
     res.cookie("enterprise_access_token", token, getEnterpriseCookieOptions());
 
@@ -177,7 +188,7 @@ async function login(req, res) {
     });
   }
 
-  const token = domainEntity.generateJwtToken();
+  const token = domainEntity.generateJwtToken(getEnterpriseJwtExpiration());
 
   res.cookie("enterprise_access_token", token, getEnterpriseCookieOptions());
 
@@ -325,7 +336,7 @@ async function validate(req, res) {
 
     const domainEntity = new EnterpriseUser(enterprise);
     const token = domainEntity.generateJwtToken(
-      process.env.ENTERPRISE_JWT_EXPIRATION || "7d",
+      getEnterpriseJwtExpiration(),
     );
 
     res.cookie("enterprise_access_token", token, getEnterpriseCookieOptions());
@@ -462,8 +473,11 @@ async function oauthGoogleRegisterCallback(req, res) {
       include: { role: true },
     });
 
+    // Aviso al administrador (Telegram) vía carpooling-notifications
+    eventBus.enterpriseCreated(enterprise, "google").catch(() => {});
+
     const domainEntity = new EnterpriseUser(enterprise);
-    const token = domainEntity.generateJwtToken();
+    const token = domainEntity.generateJwtToken(getEnterpriseJwtExpiration());
 
     res.cookie("enterprise_access_token", token, getEnterpriseCookieOptions());
 
@@ -538,7 +552,7 @@ async function oauthGoogleLoginCallback(req, res) {
     }
 
     const domainEntity = new EnterpriseUser(enterprise);
-    const token = domainEntity.generateJwtToken();
+    const token = domainEntity.generateJwtToken(getEnterpriseJwtExpiration());
 
     res.cookie("enterprise_access_token", token, getEnterpriseCookieOptions());
 
@@ -648,6 +662,8 @@ const oauthGoogleToken = catchAsync(async (req, res, next) => {
       include: { role: true },
     });
     isNew = true;
+    // Aviso al administrador (Telegram) vía carpooling-notifications
+    eventBus.enterpriseCreated(enterprise, "google").catch(() => {});
   }
 
   if (enterprise.is_deleted) {
@@ -666,7 +682,7 @@ const oauthGoogleToken = catchAsync(async (req, res, next) => {
   }
 
   const domainEntity = new EnterpriseUser(enterprise);
-  const token = domainEntity.generateJwtToken();
+  const token = domainEntity.generateJwtToken(getEnterpriseJwtExpiration());
 
   res.cookie("enterprise_access_token", token, getEnterpriseCookieOptions());
 

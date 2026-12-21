@@ -168,6 +168,22 @@ async function main() {
       description: "Desvío máximo permitido en kilómetros",
       is_active: true,
     },
+    {
+      pref_key: "discovery_radius_km",
+      value_type: "number",
+      default_value: "50",
+      enum_values: null,
+      description: "Radio (km) para recomendar eventos cercanos en Descubrir",
+      is_active: true,
+    },
+    {
+      pref_key: "event_alerts_enterprise",
+      value_type: "boolean",
+      default_value: "1",
+      enum_values: "0,1",
+      description: "¿Recibir avisos cuando mi empresa publica un evento?",
+      is_active: true,
+    },
   ];
 
   for (const pref of defaultPreferences) {

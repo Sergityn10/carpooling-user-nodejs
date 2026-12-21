@@ -132,6 +132,59 @@ async function sendBatchEmails(emails) {
   }
 }
 
+// --- Notificaciones multi-canal por lotes (catálogo de carpooling-notifications) ---
+
+const BATCH_TIMEOUT_MS = 10000;
+
+/**
+ * Envío masivo por tipo de catálogo. Se usa como fallback HTTP cuando
+ * RabbitMQ no está disponible (mismo contrato que NotificationsAPI de trayectos).
+ */
+async function sendBatchNotification({
+  idempotencyKey,
+  type,
+  channels,
+  priority,
+  sharedData,
+  userIds,
+}) {
+  try {
+    const response = await fetch(
+      `${NOTIFICATIONS_ORIGIN}/api/notifications/batch`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Service-Api-Key": process.env.INTERNAL_SERVICE_API_KEY || "",
+          ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}),
+        },
+        body: JSON.stringify({
+          idempotencyKey,
+          type,
+          channels,
+          priority,
+          sharedData,
+          userIds,
+        }),
+        signal: AbortSignal.timeout(BATCH_TIMEOUT_MS),
+      },
+    );
+    if (!response.ok) {
+      console.error(
+        `[notificationsService] sendBatchNotification ${response.status}: ${await response.text()}`,
+      );
+      return null;
+    }
+    return await response.json();
+  } catch (error) {
+    console.error(
+      "[notificationsService] sendBatchNotification error:",
+      error?.message ?? error,
+    );
+    return null;
+  }
+}
+
 // --- Push Notifications ---
 
 async function sendPush({ token, title, body, data, priority, channelId, badge }) {
@@ -395,6 +448,7 @@ async function deleteDeviceToken(userToken, { token, deviceId }) {
 }
 
 export const notificationsService = {
+  sendBatchNotification,
   sendEmail,
   sendTemplateEmail,
   sendSuggestionEmail,
