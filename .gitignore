@@ -45,3 +45,7 @@ skills-lock.json
 
 Informe de Seguridad DAST — YouConnext.pdf
 pdf_extracted_text.txt
+# Copias y variantes de .env (contienen secretos). La plantilla sí se sube.
+.env.*
+!.env.example
+*.bak
