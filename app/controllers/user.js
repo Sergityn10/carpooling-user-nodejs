@@ -2,838 +2,448 @@ import dotenv from "dotenv";
 dotenv.config();
 import { UserSchemas } from "../schemas/user.js";
 import { authorization } from "../middlewares/authorization.js";
-import database from "../database.js";
+import prisma from "../lib/prisma.js";
 import { methods as utils } from "../utils/hashing.js";
 import { methods as cryptoUtils } from "../utils/crypto.js";
 import { GoogleMapsProvider } from "../providers/google-maps.js";
+import { methods as paymentServices } from "./payment.js";
+import { DEFAULT_CONFIG as DEFAULT_WALLET_CONFIG } from "./walletConfig.js";
+import AppError from "../utils/appError.js";
+import catchAsync from "../utils/catchAsync.js";
+import { eventBus } from "../services/eventBus.js";
+import { UserDTO } from "../dto/userDto.js";
+import { isAnonymousRequest } from "../middlewares/publicAccess.js";
+import Stripe from "stripe";
+const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
 
-function isNoSuchTableError(error, tableName) {
-  const expected = `no such table: ${String(tableName ?? "").toLowerCase()}`;
-  const msg = String(
-    error?.message ??
-      error?.cause?.message ??
-      error?.cause?.proto?.message ??
-      "",
-  ).toLowerCase();
-  return msg.includes(expected);
-}
-
-function isNoSuchColumnError(error, columnName) {
-  const expected = `no such column: ${String(columnName ?? "").toLowerCase()}`;
-  const msg = String(
-    error?.message ??
-      error?.cause?.message ??
-      error?.cause?.proto?.message ??
-      "",
-  ).toLowerCase();
-  return msg.includes(expected);
-}
-
-function escapeSqliteIdentifier(identifier) {
-  return `"${String(identifier).replaceAll('"', '""')}"`;
-}
-
-async function findFirstExistingColumn(tx, tableName, preferredLowerNames) {
-  let tableInfo;
-  try {
-    tableInfo = await tx.execute({
-      sql: `PRAGMA table_info(${escapeSqliteIdentifier(tableName)})`,
-      args: [],
-    });
-  } catch (error) {
-    if (isNoSuchTableError(error, tableName)) return null;
-    throw error;
-  }
-
-  const cols = (tableInfo.rows ?? [])
-    .map((r) => ({
-      name: r?.name,
-      lower: String(r?.name ?? "").toLowerCase(),
-    }))
-    .filter((c) => c.lower.length > 0);
-
-  const selectedLower = (preferredLowerNames ?? []).find((p) =>
-    cols.some((c) => c.lower === p),
-  );
-  return cols.find((c) => c.lower === selectedLower)?.name ?? null;
-}
-
-async function findForeignKeyFromColumn(tx, tableName, referencedTableLower) {
-  let fkResult;
-  try {
-    fkResult = await tx.execute({
-      sql: `PRAGMA foreign_key_list(${escapeSqliteIdentifier(tableName)})`,
-      args: [],
-    });
-  } catch (error) {
-    if (isNoSuchTableError(error, tableName)) return null;
-    throw error;
-  }
-
-  const fkRows = fkResult.rows ?? [];
-  const match = fkRows.find(
-    (fk) => String(fk.table ?? "").toLowerCase() === referencedTableLower,
-  );
-  return match?.from ?? null;
-}
-
-async function countUserViajes(conductor) {
-  if (!conductor) return 0;
-
-  // const selectedL ower = preferred.find((p) => cols.some((c) => c.lower === p));
-  // const selected = cols.find((c) => c.lower === selectedLower)?.name;
-  // if (!selected) return 0;
-
-  const { rows } = await database.execute({
-    sql: `SELECT id FROM trayectos WHERE conductor = ?`,
-    args: [conductor],
-  });
-
-  return rows.length;
-}
-
-async function deleteAllRowsReferencingUser(tx, userId) {
-  const maxPasses = 6;
-  for (let pass = 0; pass < maxPasses; pass++) {
-    const tablesResult = await tx.execute({
-      sql: "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
-      args: [],
-    });
-
-    let deletedSomething = false;
-
-    for (const row of tablesResult.rows ?? []) {
-      const tableName = row.name;
-      if (!tableName || String(tableName).toLowerCase() === "users") continue;
-
-      const quotedTable = escapeSqliteIdentifier(tableName);
-      let fkRows;
-      try {
-        const fkResult = await tx.execute({
-          sql: `PRAGMA foreign_key_list(${quotedTable})`,
-          args: [],
-        });
-        fkRows = fkResult.rows ?? [];
-      } catch (_e) {
-        continue;
-      }
-
-      const conditions = [];
-      const args = [];
-
-      for (const fk of fkRows) {
-        if (String(fk.table ?? "").toLowerCase() !== "users") continue;
-
-        const fromCol = fk.from;
-        const toCol = fk.to;
-        if (!fromCol || !toCol) continue;
-
-        if (String(toCol).toLowerCase() === "id") {
-          if (userId !== undefined && userId !== null) {
-            conditions.push(`${escapeSqliteIdentifier(fromCol)} = ?`);
-            args.push(userId);
-          }
-        }
-      }
-
-      if (conditions.length === 0) continue;
-
-      try {
-        const delRes = await tx.execute({
-          sql: `DELETE FROM ${quotedTable} WHERE ${conditions.join(" OR ")}`,
-          args,
-        });
-        if ((delRes?.rowsAffected ?? 0) > 0) {
-          deletedSomething = true;
-        }
-      } catch (_e) {
-        // Best-effort cleanup; do not fail the whole deletion here.
-      }
-    }
-
-    if (!deletedSomething) {
-      break;
-    }
-  }
-}
-
-async function updateUserPatch(req, res) {
+const updateUserPatch = catchAsync(async (req, res, next) => {
   const result = UserSchemas.validateUserSchemaPartial(req.body);
   if (!result.success) {
-    return res
-      .status(400)
-      .send({ status: "Error", message: JSON.parse(result.error.message) });
+    return next(
+      new AppError(
+        "Los datos proporcionados no son válidos.",
+        400,
+        "VALIDATION_ERROR",
+      ),
+    );
   }
 
   const { id } = req.params;
 
-  //Comprobar si el usuario existe y es el mismo que está logueado
   const findUser = req.user ?? (await authorization.reviseCookie(req));
   if (!findUser || String(findUser.id) !== String(id)) {
-    return res.status(401).send({ status: "Error", message: "Unauthorized" });
+    return next(
+      new AppError(
+        "No tienes permiso para modificar este usuario.",
+        403,
+        "FORBIDDEN",
+      ),
+    );
   }
 
-  const { rows } = await database.execute({
-    sql: "SELECT * FROM users WHERE id = ?",
-    args: [id],
-  });
-  const user = rows[0];
+  const user = await prisma.user.findUnique({ where: { id } });
   if (!user) {
-    return res.status(404).send({ status: "Error", message: "User not found" });
+    return next(new AppError("El usuario no existe.", 404, "USER_NOT_FOUND"));
   }
 
   if (result.data.password) {
-    result.data.password = await utils.hashValue(10, result.data.password);
+    try {
+      result.data.password = await utils.hashValue(10, result.data.password);
+    } catch (hashError) {
+      console.error("[updateUserPatch] Error hasheando contraseña:", hashError);
+      return next(
+        new AppError(
+          "No se pudo procesar la contraseña. Inténtalo de nuevo.",
+          500,
+          "HASH_ERROR",
+        ),
+      );
+    }
   }
 
   if (result.data.dni) {
     const dniCandidate = String(result.data.dni);
-    const { rows: allRows } = await database.execute({
-      sql: "SELECT id, email, dni FROM users",
-      args: [],
-    });
-    const collision = (allRows ?? []).find((r) => {
-      if (!r?.dni) return false;
-      const plain = cryptoUtils.decryptFields(r, ["dni"]).dni;
-      return plain === dniCandidate && String(r.id) !== String(id);
-    });
-    if (collision) {
-      return res
-        .status(409)
-        .send({ status: "Error", message: "DNI already exists" });
+    try {
+      const allUsers = await prisma.user.findMany({
+        select: { id: true, email: true, dni: true },
+        where: { dni: { not: null } },
+      });
+      const collision = allUsers.find((r) => {
+        if (!r?.dni) return false;
+        try {
+          const plain = cryptoUtils.decryptFields(r, ["dni"]).dni;
+          return plain === dniCandidate && String(r.id) !== String(id);
+        } catch {
+          return false;
+        }
+      });
+      if (collision) {
+        return next(
+          new AppError(
+            "Ya existe un usuario registrado con este DNI/NIE.",
+            409,
+            "DNI_DUPLICATE",
+          ),
+        );
+      }
+    } catch (dniError) {
+      console.error("[updateUserPatch] Error comprobando DNI:", dniError);
+      return next(
+        new AppError(
+          "No se pudo verificar el DNI/NIE. Inténtalo de nuevo.",
+          500,
+          "DNI_CHECK_ERROR",
+        ),
+      );
     }
   }
 
-  const updatesEncrypted = cryptoUtils.encryptFields(
-    result.data,
-    cryptoUtils.USER_SENSITIVE_FIELDS,
-  );
-  result.data = updatesEncrypted;
+  let updatesEncrypted;
+  try {
+    updatesEncrypted = cryptoUtils.encryptFields(
+      result.data,
+      cryptoUtils.USER_SENSITIVE_FIELDS,
+    );
+  } catch (encryptError) {
+    console.error("[updateUserPatch] Error encriptando datos:", encryptError);
+    return next(
+      new AppError(
+        "No se pudieron procesar los datos. Inténtalo de nuevo.",
+        500,
+        "ENCRYPT_ERROR",
+      ),
+    );
+  }
 
-  const keys = Object.keys(result.data);
+  const keys = Object.keys(updatesEncrypted);
   if (keys.length === 0) {
-    return res
-      .status(400)
-      .send({ status: "Error", message: "No fields to update" });
+    return next(
+      new AppError(
+        "No se han enviado campos para actualizar.",
+        400,
+        "NO_FIELDS_TO_UPDATE",
+      ),
+    );
   }
-  const setClause = keys.map((k) => `${k} = ?`).join(", ");
-  const args = [...keys.map((k) => result.data[k]), id];
-  const updateUserQuery = await database.execute({
-    sql: `UPDATE users SET ${setClause} WHERE id = ?`,
-    args,
-  });
-  if (updateUserQuery.rowsAffected === 0) {
-    return res
-      .status(500)
-      .send({ status: "Error", message: "Failed to update user" });
-  }
-  return res
-    .status(200)
-    .send({ status: "Success", message: "User updated successfully" });
-}
 
-async function updateMyUserPatch(req, res) {
+  await prisma.user.update({ where: { id }, data: updatesEncrypted });
+
+  paymentServices
+    .updateStripeAccountFromProfile(id, result.data)
+    .catch((err) =>
+      console.error("[updateUserPatch] Error sincronizando con Stripe:", err),
+    );
+
+  await eventBus.userUpdated(id, result.data);
+
+  return res.status(200).send({
+    status: "Success",
+    message: "Usuario actualizado correctamente.",
+  });
+});
+
+const updateMyUserPatch = catchAsync(async (req, res, next) => {
   const result = UserSchemas.validateUserSchemaPartial(req.body);
   if (!result.success) {
-    return res
-      .status(400)
-      .send({ status: "Error", message: JSON.parse(result.error.message) });
+    return next(
+      new AppError(
+        "Los datos proporcionados no son válidos.",
+        400,
+        "VALIDATION_ERROR",
+      ),
+    );
   }
 
-  //Comprobar si el usuario existe y es el mismo que está logueado
   const findUser = req.user;
+  if (!findUser) {
+    return next(
+      new AppError(
+        "No se ha podido identificar tu sesión. Inicia sesión de nuevo.",
+        401,
+        "UNAUTHORIZED",
+      ),
+    );
+  }
 
   if (result.data.password) {
-    result.data.password = await utils.hashValue(10, result.data.password);
+    try {
+      result.data.password = await utils.hashValue(10, result.data.password);
+    } catch (hashError) {
+      console.error(
+        "[updateMyUserPatch] Error hasheando contraseña:",
+        hashError,
+      );
+      return next(
+        new AppError(
+          "No se pudo procesar la contraseña. Inténtalo de nuevo.",
+          500,
+          "HASH_ERROR",
+        ),
+      );
+    }
   }
 
   if (result.data.dni) {
     const dniCandidate = String(result.data.dni);
-    const { rows: allRows } = await database.execute({
-      sql: "SELECT email, dni FROM users",
-      args: [],
-    });
-    const collision = (allRows ?? []).find((r) => {
-      if (!r?.dni) return false;
-      const plain = cryptoUtils.decryptFields(r, ["dni"]).dni;
-      return (
-        plain === dniCandidate && String(r.email) !== String(findUser.email)
+    try {
+      const allUsers = await prisma.user.findMany({
+        select: { email: true, dni: true },
+        where: { dni: { not: null } },
+      });
+      const collision = allUsers.find((r) => {
+        if (!r?.dni) return false;
+        try {
+          const plain = cryptoUtils.decryptFields(r, ["dni"]).dni;
+          return (
+            plain === dniCandidate && String(r.email) !== String(findUser.email)
+          );
+        } catch {
+          return false;
+        }
+      });
+      if (collision) {
+        return next(
+          new AppError(
+            "Ya existe un usuario registrado con este DNI/NIE.",
+            409,
+            "DNI_DUPLICATE",
+          ),
+        );
+      }
+    } catch (dniError) {
+      console.error("[updateMyUserPatch] Error comprobando DNI:", dniError);
+      return next(
+        new AppError(
+          "No se pudo verificar el DNI/NIE. Inténtalo de nuevo.",
+          500,
+          "DNI_CHECK_ERROR",
+        ),
       );
-    });
-    if (collision) {
-      return res
-        .status(409)
-        .send({ status: "Error", message: "DNI already exists" });
     }
   }
 
-  const updatesEncrypted = cryptoUtils.encryptFields(
-    result.data,
-    cryptoUtils.USER_SENSITIVE_FIELDS,
-  );
-  result.data = updatesEncrypted;
+  let updatesEncrypted;
+  try {
+    updatesEncrypted = cryptoUtils.encryptFields(
+      result.data,
+      cryptoUtils.USER_SENSITIVE_FIELDS,
+    );
+  } catch (encryptError) {
+    console.error("[updateMyUserPatch] Error encriptando datos:", encryptError);
+    return next(
+      new AppError(
+        "No se pudieron procesar los datos. Inténtalo de nuevo.",
+        500,
+        "ENCRYPT_ERROR",
+      ),
+    );
+  }
 
-  const keys = Object.keys(result.data);
+  const keys = Object.keys(updatesEncrypted);
   if (keys.length === 0) {
-    return res
-      .status(400)
-      .send({ status: "Error", message: "No fields to update" });
+    return next(
+      new AppError(
+        "No se han enviado campos para actualizar.",
+        400,
+        "NO_FIELDS_TO_UPDATE",
+      ),
+    );
   }
-  const setClause = keys.map((k) => `${k} = ?`).join(", ");
-  const args = [...keys.map((k) => result.data[k]), findUser.email];
-  const updateUserQuery = await database.execute({
-    sql: `UPDATE users SET ${setClause} WHERE email = ?`,
-    args,
-  });
-  if (updateUserQuery.rowsAffected === 0) {
-    return res
-      .status(500)
-      .send({ status: "Error", message: "Failed to update user" });
-  }
-  return res
-    .status(200)
-    .send({ status: "Success", message: "User updated successfully" });
-}
 
-async function removeUser(req, res) {
+  await prisma.user.update({
+    where: { email: findUser.email },
+    data: updatesEncrypted,
+  });
+
+  paymentServices
+    .updateStripeAccountFromProfile(findUser.id, result.data)
+    .catch((err) =>
+      console.error("[updateMyUserPatch] Error sincronizando con Stripe:", err),
+    );
+
+  await eventBus.userUpdated(findUser.id, result.data);
+
+  return res.status(200).send({
+    status: "Success",
+    message: "Usuario actualizado correctamente.",
+  });
+});
+
+const removeUser = catchAsync(async (req, res, next) => {
   const { id } = req.params;
 
-  //Comprobar si el usuario existe y es el mismo que está logueado
   const findUser = req.user ?? (await authorization.reviseCookie(req));
-  if (!findUser || String(findUser.id) !== String(id)) {
-    return res.status(401).send({ status: "Error", message: "Unauthorized" });
+  if (!findUser) {
+    return next(new AppError("Unauthorized", 401, "UNAUTHORIZED"));
   }
 
-  let userId = null;
+  const isSelf = String(findUser.id) === String(id);
+  const isAdmin = findUser.role?.name === "admin" || findUser.role === "admin";
 
-  let tx;
-  try {
-    tx = await database.transaction("write");
+  if (!isSelf && !isAdmin) {
+    return next(
+      new AppError(
+        "No tienes permisos para eliminar a este usuario.",
+        403,
+        "FORBIDDEN",
+      ),
+    );
+  }
 
-    try {
-      await tx.execute({
-        sql: "PRAGMA foreign_keys = ON",
-        args: [],
-      });
-    } catch (_e) {}
+  const user = await prisma.user.findUnique({ where: { id } });
+  if (!user) {
+    return next(new AppError("User not found", 404, "USER_NOT_FOUND"));
+  }
 
-    const { rows: userRows } = await tx.execute({
-      sql: "SELECT * FROM users WHERE id = ?",
-      args: [id],
-    });
-    const user = userRows[0];
-    if (!user) {
-      try {
-        await tx.rollback();
-      } catch (_e) {}
-      return res
-        .status(404)
-        .send({ status: "Error", message: "User not found" });
-    }
+  if (isAdmin && isSelf) {
+    return next(
+      new AppError(
+        "Un administrador no puede eliminarse a sí mismo.",
+        400,
+        "ADMIN_SELF_DELETE",
+      ),
+    );
+  }
 
-    userId = user.id;
+  await prisma.user.delete({ where: { id } });
 
-    // username no longer exists; keep a null placeholder for best-effort cleanup
+  await eventBus.userDeleted(id, !isSelf);
 
-    try {
-      await tx.execute({
-        sql: "PRAGMA foreign_keys = OFF",
-        args: [],
-      });
-    } catch (_e) {}
-
-    // Best-effort automatic cascade delete for any table that has FK -> users.
-    // This prevents missing a table (and hitting SQLITE_CONSTRAINT) when deleting the user.
-    await deleteAllRowsReferencingUser(tx, userId);
-
-    try {
-      await tx.execute({
-        sql: `DELETE FROM payment_intents
-                      WHERE sender_account IN (SELECT stripe_account_id FROM accounts WHERE user_id = ?)`,
-        args: [userId],
-      });
-    } catch (error) {
-      if (
-        !isNoSuchTableError(error, "payment_intents") &&
-        !isNoSuchTableError(error, "accounts")
-      ) {
-        throw error;
-      }
-    }
-
-    try {
-      await tx.execute({
-        sql: `DELETE FROM payment_intents
-                      WHERE id_reserva IN (SELECT id_reserva FROM reservas WHERE user_id = ?)`,
-        args: [userId],
-      });
-    } catch (error) {
-      if (
-        !isNoSuchTableError(error, "payment_intents") &&
-        !isNoSuchTableError(error, "reservas") &&
-        !isNoSuchColumnError(error, "user_id")
-      ) {
-        throw error;
-      }
-    }
-
-    try {
-      const trayectosCol = await findFirstExistingColumn(tx, "trayectos", [
-        "conductor",
-        "driver",
-        "user",
-        "usuario",
-        "owner",
-        "creator",
-        "created_by",
-        "userId_user",
-        "userId_driver",
-      ]);
-
-      const trayectosIdCol = await findFirstExistingColumn(tx, "trayectos", [
-        "id",
-        "id_trayecto",
-        "id_viaje",
-      ]);
-
-      let trayectoIds = [];
-      if (trayectosCol && trayectosIdCol) {
-        const idsRes = await tx.execute({
-          sql: `SELECT ${escapeSqliteIdentifier(trayectosIdCol)} AS id FROM trayectos WHERE ${escapeSqliteIdentifier(trayectosCol)} = ?`,
-          args: [userId],
-        });
-        trayectoIds = (idsRes.rows ?? [])
-          .map((r) => r?.id)
-          .filter((v) => v !== undefined && v !== null);
-      }
-
-      let reservaIds = [];
-      try {
-        const reservasUserCol = await findFirstExistingColumn(tx, "reservas", [
-          "user_id",
-          "user",
-          "usuario",
-        ]);
-        const reservasTrayectoFkCol = await findForeignKeyFromColumn(
-          tx,
-          "reservas",
-          "trayectos",
-        );
-
-        if (reservasUserCol) {
-          await tx.execute({
-            sql: `DELETE FROM reservas WHERE ${escapeSqliteIdentifier(reservasUserCol)} = ?`,
-            args: [userId],
-          });
-        }
-
-        if (reservasTrayectoFkCol && trayectoIds.length > 0) {
-          const placeholders = trayectoIds.map(() => "?").join(", ");
-
-          const reservaIdCol = await findFirstExistingColumn(tx, "reservas", [
-            "id_reserva",
-            "id",
-          ]);
-
-          if (reservaIdCol) {
-            const rids = await tx.execute({
-              sql: `SELECT ${escapeSqliteIdentifier(reservaIdCol)} AS id FROM reservas WHERE ${escapeSqliteIdentifier(reservasTrayectoFkCol)} IN (${placeholders})`,
-              args: trayectoIds,
-            });
-            reservaIds = (rids.rows ?? [])
-              .map((r) => r?.id)
-              .filter((v) => v !== undefined && v !== null);
-          }
-
-          await tx.execute({
-            sql: `DELETE FROM reservas WHERE ${escapeSqliteIdentifier(reservasTrayectoFkCol)} IN (${placeholders})`,
-            args: trayectoIds,
-          });
-        }
-      } catch (error) {
-        if (!isNoSuchTableError(error, "reservas")) {
-          throw error;
-        }
-      }
-
-      if (reservaIds.length > 0) {
-        const placeholders = reservaIds.map(() => "?").join(", ");
-
-        try {
-          await tx.execute({
-            sql: `DELETE FROM payment_intents WHERE id_reserva IN (${placeholders})`,
-            args: reservaIds,
-          });
-        } catch (error) {
-          if (!isNoSuchTableError(error, "payment_intents")) {
-            throw error;
-          }
-        }
-
-        try {
-          await tx.execute({
-            sql: `DELETE FROM wallet_transactions WHERE id_reserva IN (${placeholders})`,
-            args: reservaIds,
-          });
-        } catch (error) {
-          if (!isNoSuchTableError(error, "wallet_transactions")) {
-            throw error;
-          }
-        }
-      }
-
-      try {
-        await tx.execute({
-          sql: "DELETE FROM comments WHERE user_id_commentator = ? OR user_id_trayect = ?",
-          args: [userId, userId],
-        });
-      } catch (error) {
-        if (!isNoSuchTableError(error, "comments")) {
-          if (!isNoSuchColumnError(error, "user_id_commentator")) {
-            throw error;
-          }
-        }
-      }
-
-      if (trayectoIds.length > 0) {
-        const placeholders = trayectoIds.map(() => "?").join(", ");
-        try {
-          await tx.execute({
-            sql: `DELETE FROM comments WHERE id_trayecto IN (${placeholders})`,
-            args: trayectoIds,
-          });
-        } catch (error) {
-          if (
-            !isNoSuchTableError(error, "comments") &&
-            !isNoSuchColumnError(error, "id_trayecto")
-          ) {
-            throw error;
-          }
-        }
-      }
-
-      if (trayectosCol) {
-        await tx.execute({
-          sql: `DELETE FROM trayectos WHERE ${escapeSqliteIdentifier(trayectosCol)} = ?`,
-          args: [userId],
-        });
-      }
-    } catch (error) {
-      if (!isNoSuchTableError(error, "trayectos")) {
-        throw error;
-      }
-    }
-
-    try {
-      await tx.execute({
-        sql: "DELETE FROM telegram_info WHERE user_id = ?",
-        args: [userId],
-      });
-    } catch (error) {
-      if (!isNoSuchTableError(error, "telegram_info")) {
-        if (!isNoSuchColumnError(error, "user_id")) {
-          throw error;
-        }
-      }
-    }
-
-    try {
-      await tx.execute({
-        sql: "DELETE FROM cars WHERE user_id = ?",
-        args: [userId],
-      });
-    } catch (error) {
-      if (!isNoSuchTableError(error, "cars")) {
-        if (!isNoSuchColumnError(error, "user_id")) {
-          throw error;
-        }
-      }
-    }
-
-    try {
-      await tx.execute({
-        sql: "DELETE FROM accounts WHERE user_id = ?",
-        args: [userId],
-      });
-    } catch (error) {
-      if (!isNoSuchTableError(error, "accounts")) {
-        if (!isNoSuchColumnError(error, "user_id")) {
-          throw error;
-        }
-      }
-    }
-
-    try {
-      await tx.execute({
-        sql: "DELETE FROM disponibilidad_semanal WHERE user_id = ?",
-        args: [userId],
-      });
-    } catch (error) {
-      if (isNoSuchTableError(error, "disponibilidad_semanal")) {
-        // ignore
-      } else if (isNoSuchColumnError(error, "user_id")) {
-        // ignore (legacy schema)
-      } else {
-        throw error;
-      }
-    }
-
-    if (userId !== undefined && userId !== null) {
-      try {
-        await tx.execute({
-          sql: "DELETE FROM wallet_payouts WHERE user_id = ?",
-          args: [userId],
-        });
-      } catch (error) {
-        if (!isNoSuchTableError(error, "wallet_payouts")) {
-          throw error;
-        }
-      }
-
-      try {
-        await tx.execute({
-          sql: "DELETE FROM wallet_transactions WHERE user_id = ?",
-          args: [userId],
-        });
-      } catch (error) {
-        if (!isNoSuchTableError(error, "wallet_transactions")) {
-          throw error;
-        }
-      }
-
-      try {
-        await tx.execute({
-          sql: "DELETE FROM wallet_recharges WHERE user_id = ?",
-          args: [userId],
-        });
-      } catch (error) {
-        if (!isNoSuchTableError(error, "wallet_recharges")) {
-          throw error;
-        }
-      }
-
-      try {
-        await tx.execute({
-          sql: "DELETE FROM wallet_accounts WHERE user_id = ?",
-          args: [userId],
-        });
-      } catch (error) {
-        if (!isNoSuchTableError(error, "wallet_accounts")) {
-          throw error;
-        }
-      }
-    }
-
-    try {
-      await tx.execute({
-        sql: "DELETE FROM accounts WHERE user_id = ?",
-        args: [userId],
-      });
-    } catch (error) {
-      if (!isNoSuchTableError(error, "accounts")) {
-        throw error;
-      }
-    }
-
-    await deleteAllRowsReferencingUser(tx, userId);
-
-    const deleteUserQuery = await tx.execute({
-      sql: "DELETE FROM users WHERE id = ?",
-      args: [userId],
-    });
-    if (deleteUserQuery.rowsAffected === 0) {
-      try {
-        await tx.rollback();
-      } catch (_e) {}
-      return res
-        .status(500)
-        .send({ status: "Error", message: "Failed to delete user" });
-    }
-
-    await deleteAllRowsReferencingUser(tx, userId);
-
-    try {
-      await tx.execute({
-        sql: "PRAGMA foreign_keys = ON",
-        args: [],
-      });
-    } catch (_e) {}
-
-    await tx.commit();
-
+  if (isSelf) {
     try {
       res.clearCookie("access_token", {
         httpOnly: true,
-        secure: true,
-        sameSite: "none",
+        secure: process.env.NODE_ENV === "production",
+        sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
         path: "/",
-        domain: process.env.ORIGIN,
+      });
+      res.clearCookie("refresh_token", {
+        httpOnly: true,
+        secure: process.env.NODE_ENV === "production",
+        sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
+        path: "/",
       });
     } catch (_e) {}
-
-    return res
-      .status(200)
-      .send({ status: "Success", message: "User deleted successfully" });
-  } catch (error) {
-    if (tx) {
-      try {
-        await tx.rollback();
-      } catch (_e) {}
-    }
-
-    if (error?.code === "SQLITE_CONSTRAINT") {
-      try {
-        const diagUserId = userId;
-
-        const tables = await database.execute({
-          sql: "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
-          args: [],
-        });
-        const pending = [];
-
-        for (const r of tables.rows ?? []) {
-          const t = r.name;
-          if (!t || String(t).toLowerCase() === "users") continue;
-          const qt = escapeSqliteIdentifier(t);
-
-          let fkList;
-          try {
-            fkList = await database.execute({
-              sql: `PRAGMA foreign_key_list(${qt})`,
-              args: [],
-            });
-          } catch (_e) {
-            continue;
-          }
-
-          for (const fk of fkList.rows ?? []) {
-            if (String(fk.table ?? "").toLowerCase() !== "users") continue;
-            const fromCol = fk.from;
-            const toCol = fk.to;
-            if (!fromCol || !toCol) continue;
-
-            let countQuery;
-            let countArgs;
-            if (
-              String(toCol).toLowerCase() === "id" &&
-              diagUserId !== undefined &&
-              diagUserId !== null
-            ) {
-              countQuery = `SELECT COUNT(1) as c FROM ${qt} WHERE ${escapeSqliteIdentifier(fromCol)} = ?`;
-              countArgs = [diagUserId];
-            } else {
-              continue;
-            }
-
-            try {
-              const c = await database.execute({
-                sql: countQuery,
-                args: countArgs,
-              });
-              const n = Number(c.rows?.[0]?.c ?? 0);
-              if (n > 0) {
-                pending.push({
-                  table: t,
-                  column: fromCol,
-                  parentColumn: toCol,
-                  count: n,
-                });
-              }
-            } catch (_e) {}
-          }
-        }
-
-        if (pending.length > 0) {
-          console.error("Delete user blocked by FK references:", pending);
-        }
-      } catch (_e) {}
-
-      return res.status(409).send({
-        status: "Error",
-        message: "User deletion blocked by related records",
-      });
-    }
-    console.error(error);
-    return res
-      .status(500)
-      .send({ status: "Error", message: "Failed to delete user" });
   }
-}
 
-async function getUserInfo(req, res) {
-  const { id } = req.params;
-  const { rows: userRows } = await database.execute({
-    sql: "SELECT * FROM users WHERE id = ?",
-    args: [id],
+  return res.status(200).send({
+    status: "Success",
+    message: isSelf
+      ? "User deleted successfully"
+      : "Usuario eliminado correctamente por el administrador.",
   });
+});
+
+const getUserInfo = catchAsync(async (req, res, next) => {
+  const { id } = req.params;
+
+  const rawUser = await prisma.user.findUnique({
+    where: { id },
+    include: { role: true },
+  });
+
+  if (!rawUser) {
+    return next(new AppError("User not found", 404, "USER_NOT_FOUND"));
+  }
+
   const user = cryptoUtils.decryptFields(
-    userRows[0],
+    rawUser,
     cryptoUtils.USER_SENSITIVE_FIELDS,
   );
-  if (!user) {
-    return res.status(404).send({ status: "Error", message: "User not found" });
-  }
 
-  const opinionsQuery = await database.execute({
-    sql: "SELECT * FROM comments WHERE user_id_trayect = ?",
-    args: [id],
-  });
-  const myOpinionsQuery = await database.execute({
-    sql: "SELECT * FROM comments WHERE user_id_commentator = ?",
-    args: [id],
-  });
-  let ListOpinions = opinionsQuery.rows;
-  const numOpinions = ListOpinions.length;
-  let myListOpinions = myOpinionsQuery.rows;
-  const myNumOpinions = myListOpinions.length;
-  let averageRating;
-  if (numOpinions === 0) {
-    averageRating = 0;
-  } else {
-    averageRating =
-      ListOpinions.reduce((acc, opinion) => acc + opinion.rating, 0) /
-      numOpinions;
-  }
+  const [
+    receivedComments,
+    givenComments,
+    userPreferences,
+    walletConfigRow,
+    stripeAccount,
+    walletAccount,
+  ] = await Promise.all([
+    prisma.comment.findMany({ where: { user_id_trayect: id } }),
+    prisma.comment.findMany({ where: { user_id_commentator: id } }),
+    prisma.userPreference.findMany({
+      where: { user_id: id },
+      select: { pref_key: true, value: true },
+    }),
+    prisma.walletConfig.findUnique({ where: { user_id: id } }),
+    rawUser.stripe_account
+      ? prisma.account.findUnique({
+          where: { stripe_account_id: rawUser.stripe_account },
+          select: {
+            charges_enabled: true,
+            transfers_enabled: true,
+            details_submitted: true,
+          },
+        })
+      : Promise.resolve(null),
+    prisma.walletAccount.findFirst({
+      where: { user_id: String(id), currency: "eur" },
+      select: { id: true, balance: true, status: true },
+    }),
+  ]);
 
-  let viajes = 0;
-  try {
-    viajes = await countUserViajes(user.id);
-  } catch (_e) {
-    viajes = 0;
-  }
+  const numOpinions = receivedComments.length;
+  const averageRating =
+    numOpinions === 0
+      ? 0
+      : receivedComments.reduce((acc, c) => acc + c.rating, 0) / numOpinions;
 
-  // Fetch user preferences
-  const preferencesRows = await database.execute({
-    sql: "SELECT pref_key, value FROM user_preferences WHERE user_id = ?",
-    args: [id],
-  });
   const preferences = {};
-  (preferencesRows.rows || []).forEach((row) => {
+  userPreferences.forEach((row) => {
     preferences[row.pref_key] = row.value;
   });
 
-  const userInfo = {
+  const isOwnerOrAdmin =
+    req.user &&
+    (String(req.user.id) === String(id) || req.user.role?.name === "admin");
+
+  const responseData = {
     userId: user.id,
     name: user.name,
     surname: user.surname,
-    phone: user.phone,
-    email: user.email,
     img_perfil: user.img_perfil,
-    role: user.role,
-    averageRating: averageRating,
-    numOpinions: numOpinions,
-    myNumOpinions: myNumOpinions,
+    role: user.role?.name ?? "user",
+    averageRating,
+    numOpinions,
+    myNumOpinions: givenComments.length,
     about_me: user.about_me,
-    viajes: viajes,
-    preferences: preferences,
+    preferences,
   };
+
+  if (isOwnerOrAdmin) {
+    responseData.phone = user.phone;
+    responseData.email = user.email;
+    responseData.fecha_nacimiento = user.fecha_nacimiento;
+    responseData.genero = user.genero;
+    responseData.ciudad = user.ciudad;
+    responseData.provincia = user.provincia;
+    responseData.codigo_postal = user.codigo_postal;
+    responseData.direccion = user.direccion;
+    responseData.pais = user.pais;
+    responseData.wallet_config = walletConfigRow ?? {
+      user_id: id,
+      ...DEFAULT_WALLET_CONFIG,
+    };
+    responseData.monedero = {
+      disponible:
+        Boolean(stripeAccount?.charges_enabled) ||
+        Boolean(stripeAccount?.transfers_enabled),
+      stripe_account: Boolean(rawUser.stripe_account),
+      onboarding_completado: Boolean(rawUser.onboarding_ended),
+      charges_enabled: Boolean(stripeAccount?.charges_enabled),
+      transfers_enabled: Boolean(stripeAccount?.transfers_enabled),
+      details_submitted: Boolean(stripeAccount?.details_submitted),
+      wallet_activa: walletAccount?.status === "active",
+      wallet_balance: walletAccount ? Number(walletAccount.balance) : 0,
+    };
+  }
 
   return res.status(200).send({
     status: "Success",
     message: "User found successfully",
-    data: userInfo,
+    data: UserDTO.sanitize(responseData),
   });
-}
+});
 
 function normalizeLocationText(value) {
   return String(value ?? "")
@@ -841,13 +451,16 @@ function normalizeLocationText(value) {
     .toLowerCase();
 }
 
-async function getUniqueUsersByLocation(req, res) {
+const getUniqueUsersByLocation = catchAsync(async (req, res, next) => {
   const rawLocation = req.query?.location;
   if (!rawLocation || normalizeLocationText(rawLocation).length < 2) {
-    return res.status(400).send({
-      status: "Error",
-      message: "Missing or invalid query param: location",
-    });
+    return next(
+      new AppError(
+        "Missing or invalid query param: location",
+        400,
+        "VALIDATION_ERROR",
+      ),
+    );
   }
 
   let details;
@@ -855,33 +468,27 @@ async function getUniqueUsersByLocation(req, res) {
     details = await GoogleMapsProvider.geocodeAddressDetails(rawLocation);
   } catch (error) {
     const msg = error?.message ?? String(error);
-    return res
-      .status(400)
-      .send({ status: "Error", message: `Ubicación no válida: ${msg}` });
+    return next(
+      new AppError(`Ubicación no válida: ${msg}`, 400, "INVALID_LOCATION"),
+    );
   }
 
   const city = details?.city;
   if (!city || normalizeLocationText(city).length === 0) {
-    return res.status(400).send({
-      status: "Error",
-      message:
+    return next(
+      new AppError(
         "La ubicación no corresponde a una ciudad reconocible (falta componente 'locality').",
-    });
+        400,
+        "INVALID_LOCATION",
+      ),
+    );
   }
 
-  let rows;
-  try {
-    const q = await database.execute({
-      sql: "SELECT * FROM users WHERE ciudad IS NOT NULL AND trim(lower(ciudad)) = trim(lower(?))",
-      args: [city],
-    });
-    rows = q.rows ?? [];
-  } catch (error) {
-    console.error("Error fetching users by location:", error);
-    return res
-      .status(500)
-      .send({ status: "Error", message: "Failed to fetch users" });
-  }
+  const rows = await prisma.$queryRaw`
+    SELECT * FROM users
+    WHERE ciudad IS NOT NULL
+    AND TRIM(LOWER(ciudad)) = TRIM(LOWER(${city}))
+  `;
 
   const decryptedRows = (rows ?? []).map((r) =>
     cryptoUtils.decryptFields(r, cryptoUtils.USER_SENSITIVE_FIELDS),
@@ -898,6 +505,7 @@ async function getUniqueUsersByLocation(req, res) {
     users.push({
       id: u.id,
       name: u.name ?? null,
+      surname: u.surname ?? null,
       img_perfil: u.img_perfil ?? null,
       ciudad: u.ciudad ?? null,
     });
@@ -917,74 +525,441 @@ async function getUniqueUsersByLocation(req, res) {
     count: users.length,
     users,
   });
+});
+
+const PROFILE_COMPLETENESS_FIELDS = [
+  {
+    campo: "dni",
+    porcentaje_otorga: 35,
+    mensaje_sugerido: "Añade tu DNI/NIE para poder realizar y recibir pagos.",
+    check: (user) => Boolean(user.dni),
+  },
+  {
+    campo: "coche",
+    porcentaje_otorga: 30,
+    mensaje_sugerido:
+      "Registra al menos un coche con matrícula para poder ofrecer trayectos.",
+    check: (_user, carCount) => carCount > 0,
+  },
+  {
+    campo: "telefono",
+    porcentaje_otorga: 15,
+    mensaje_sugerido:
+      "Añade tu teléfono para mejorar la seguridad de tu cuenta.",
+    check: (user) => Boolean(user.phone),
+  },
+  {
+    campo: "avatar",
+    porcentaje_otorga: 10,
+    mensaje_sugerido:
+      "Sube una foto de perfil para que otros usuarios te reconozcan.",
+    check: (user) => Boolean(user.img_perfil),
+  },
+  {
+    campo: "nombre",
+    porcentaje_otorga: 5,
+    mensaje_sugerido: "Añade tu nombre para personalizar tu perfil.",
+    check: (user) => Boolean(user.name),
+  },
+  {
+    campo: "apellidos",
+    porcentaje_otorga: 5,
+    mensaje_sugerido: "Añade tus apellidos para completar tu perfil.",
+    check: (user) => Boolean(user.surname),
+  },
+];
+
+const CAE_COMPLETENESS_FIELDS = [
+  {
+    campo: "dni",
+    porcentaje_otorga: 35,
+    mensaje_sugerido:
+      "Añade tu DNI/NIE para poder generar CAEs (requerido por el Anexo III antifraude).",
+    check: (user) => Boolean(user.dni),
+  },
+  {
+    campo: "coche",
+    porcentaje_otorga: 30,
+    mensaje_sugerido:
+      "Registra al menos un coche con matrícula para poder generar CAEs de tus trayectos.",
+    check: (_user, carCount) => carCount > 0,
+  },
+  {
+    campo: "telefono",
+    porcentaje_otorga: 15,
+    mensaje_sugerido:
+      "Añade tu teléfono para incluirlo en el listado de viajeros del CAE.",
+    check: (user) => Boolean(user.phone),
+  },
+  {
+    campo: "nombre",
+    porcentaje_otorga: 10,
+    mensaje_sugerido:
+      "Añade tu nombre para incluirlo en el listado de viajeros del CAE.",
+    check: (user) => Boolean(user.name),
+  },
+  {
+    campo: "apellidos",
+    porcentaje_otorga: 10,
+    mensaje_sugerido:
+      "Añade tus apellidos para completar el listado de viajeros del CAE.",
+    check: (user) => Boolean(user.surname),
+  },
+];
+
+function calculateCompleteness(fields, user, carCount = 0) {
+  let porcentaje_total = 0;
+  const campos_faltantes = [];
+
+  for (const field of fields) {
+    const isComplete = field.check(user, carCount);
+    if (isComplete) {
+      porcentaje_total += field.porcentaje_otorga;
+    } else {
+      campos_faltantes.push({
+        campo: field.campo,
+        porcentaje_otorga: field.porcentaje_otorga,
+        mensaje_sugerido: field.mensaje_sugerido,
+      });
+    }
+  }
+
+  porcentaje_total = Math.min(100, porcentaje_total);
+
+  return { porcentaje_total, campos_faltantes };
 }
-async function getMyUserInfo(req, res) {
+
+const getMyUserInfo = catchAsync(async (req, res, next) => {
   const findUser = req.user;
-  const opinionsQuery = await database.execute({
-    sql: "SELECT * FROM comments WHERE user_id_trayect = ?",
-    args: [findUser.id],
-  });
-  const myOpinionsQuery = await database.execute({
-    sql: "SELECT * FROM comments WHERE user_id_commentator = ?",
-    args: [findUser.id],
-  });
-  let ListOpinions = opinionsQuery.rows;
-  const numOpinions = ListOpinions.length;
-  let myListOpinions = myOpinionsQuery.rows;
-  const myNumOpinions = myListOpinions.length;
-  let averageRating;
-  if (numOpinions === 0) {
-    averageRating = 0;
-  } else {
-    averageRating =
-      ListOpinions.reduce((acc, opinion) => acc + opinion.rating, 0) /
-      numOpinions;
-  }
 
-  let viajes = 0;
-  try {
-    viajes = await countUserViajes(findUser.id);
-  } catch (_e) {
-    viajes = 0;
-  }
+  const [
+    receivedComments,
+    givenComments,
+    userPreferences,
+    carCount,
+    stripeAccount,
+    walletAccount,
+    walletConfigRow,
+  ] = await Promise.all([
+    prisma.comment.findMany({ where: { user_id_trayect: findUser.id } }),
+    prisma.comment.findMany({ where: { user_id_commentator: findUser.id } }),
+    prisma.userPreference.findMany({
+      where: { user_id: findUser.id },
+      select: { pref_key: true, value: true },
+    }),
+    prisma.car.count({ where: { user_id: String(findUser.id) } }),
+    findUser.stripe_account
+      ? prisma.account.findUnique({
+          where: { stripe_account_id: findUser.stripe_account },
+          select: {
+            charges_enabled: true,
+            transfers_enabled: true,
+            details_submitted: true,
+          },
+        })
+      : Promise.resolve(null),
+    prisma.walletAccount.findFirst({
+      where: { user_id: String(findUser.id), currency: "eur" },
+      select: { id: true, balance: true, status: true },
+    }),
+    prisma.walletConfig.findUnique({ where: { user_id: String(findUser.id) } }),
+  ]);
 
-  // Fetch user preferences
-  const preferencesRows = await database.execute({
-    sql: "SELECT pref_key, value FROM user_preferences WHERE user_id = ?",
-    args: [findUser.id],
-  });
+  const numOpinions = receivedComments.length;
+  const averageRating =
+    numOpinions === 0
+      ? 0
+      : receivedComments.reduce((acc, c) => acc + c.rating, 0) / numOpinions;
+
   const preferences = {};
-  (preferencesRows.rows || []).forEach((row) => {
+  userPreferences.forEach((row) => {
     preferences[row.pref_key] = row.value;
   });
 
-  const userInfo = {
+  const completitud = calculateCompleteness(
+    PROFILE_COMPLETENESS_FIELDS,
+    findUser,
+    carCount,
+  );
+  const completitud_cae = calculateCompleteness(
+    CAE_COMPLETENESS_FIELDS,
+    findUser,
+    carCount,
+  );
+
+  const monedero = {
+    disponible:
+      Boolean(stripeAccount?.charges_enabled) ||
+      Boolean(stripeAccount?.transfers_enabled),
+    stripe_account: Boolean(findUser.stripe_account),
+    onboarding_completado: Boolean(findUser.onboarding_ended),
+    charges_enabled: Boolean(stripeAccount?.charges_enabled),
+    transfers_enabled: Boolean(stripeAccount?.transfers_enabled),
+    details_submitted: Boolean(stripeAccount?.details_submitted),
+    wallet_activa: walletAccount?.status === "active",
+    wallet_balance: walletAccount ? Number(walletAccount.balance) : 0,
+    config: walletConfigRow ?? {
+      user_id: findUser.id,
+      ...DEFAULT_WALLET_CONFIG,
+    },
+    mensaje: !findUser.stripe_account
+      ? "No tienes cuenta Stripe Connect configurada."
+      : !findUser.onboarding_ended
+        ? "Completa el onboarding de Stripe para poder recibir ganancias."
+        : !stripeAccount?.charges_enabled
+          ? "Tu cuenta Stripe no tiene cobros habilitados."
+          : !stripeAccount?.transfers_enabled
+            ? "Tu cuenta Stripe no tiene transferencias habilitadas."
+            : walletAccount?.status === "blocked"
+              ? "Tu monedero está bloqueado. Contacta con soporte."
+              : "Tu monedero está disponible para recibir ganancias.",
+  };
+
+  const myData = {
     name: findUser.name,
     surname: findUser.surname,
     phone: findUser.phone,
     email: findUser.email,
     img_perfil: findUser.img_perfil,
-    role: findUser.role,
-    averageRating: averageRating,
-    numOpinions: numOpinions,
-    myNumOpinions: myNumOpinions,
+    role: findUser.role?.name ?? "user",
+    fecha_nacimiento: findUser.fecha_nacimiento,
+    genero: findUser.genero,
+    ciudad: findUser.ciudad,
+    provincia: findUser.provincia,
+    codigo_postal: findUser.codigo_postal,
+    direccion: findUser.direccion,
+    pais: findUser.pais,
+    averageRating,
+    numOpinions,
+    myNumOpinions: givenComments.length,
     about_me: findUser.about_me,
-    viajes: viajes,
-    preferences: preferences,
+    preferences,
   };
 
   return res.status(200).send({
     status: "Success",
     message: "User found successfully",
-    data: userInfo,
+    data: UserDTO.sanitize(myData),
+    completitud,
+    completitud_cae,
+    monedero: UserDTO.sanitize(monedero),
   });
-}
+});
+
+const getPublicUserInfo = catchAsync(async (req, res, next) => {
+  const { id } = req.params;
+  const rawUser = await prisma.user.findUnique({
+    where: { id: String(id) },
+    select: { id: true, name: true, surname: true, img_perfil: true },
+  });
+
+  if (!rawUser) {
+    return next(new AppError("User not found", 404, "USER_NOT_FOUND"));
+  }
+
+  const user = cryptoUtils.decryptFields(rawUser, ["name", "surname"]);
+
+  return res.status(200).send({ status: "Success", user });
+});
+
+const getPublicUsersBatch = catchAsync(async (req, res, next) => {
+  const { ids } = req.body;
+
+  if (!Array.isArray(ids) || ids.length === 0) {
+    return next(
+      new AppError("ids must be a non-empty array", 400, "VALIDATION_ERROR"),
+    );
+  }
+
+  const users = await prisma.user.findMany({
+    where: { id: { in: ids.map(String) } },
+    select: { id: true, name: true, surname: true, img_perfil: true },
+  });
+
+  const decryptedUsers = users.map((u) =>
+    cryptoUtils.decryptFields(u, ["name", "surname"]),
+  );
+
+  return res.status(200).send({ status: "Success", users: decryptedUsers });
+});
+
+const ANONYMOUS_HIDDEN_PROFILE_FIELDS = [
+  "fecha_nacimiento",
+  "genero",
+  "ciudad",
+  "provincia",
+];
+
+const getPublicUserProfile = catchAsync(async (req, res, next) => {
+  const { id } = req.params;
+
+  const rawUser = await prisma.user.findUnique({
+    where: { id: String(id) },
+    select: {
+      id: true,
+      name: true,
+      surname: true,
+      img_perfil: true,
+      about_me: true,
+      genero: true,
+      fecha_nacimiento: true,
+      ciudad: true,
+      provincia: true,
+      pais: true,
+      created_at: true,
+      cars: {
+        select: {
+          id_coche: true,
+          marca: true,
+          modelo: true,
+          color: true,
+          tipo_combustible: true,
+          num_plazas: true,
+          year: true,
+        },
+      },
+      commentsReceived: {
+        select: {
+          id_comment: true,
+          opinion: true,
+          rating: true,
+          id_trayecto: true,
+          user_id_commentator: true,
+        },
+      },
+      _count: {
+        select: {
+          eventParticipations: true,
+        },
+      },
+    },
+  });
+
+  if (!rawUser) {
+    return next(new AppError("User not found", 404, "USER_NOT_FOUND"));
+  }
+
+  const user = cryptoUtils.decryptFields(rawUser, [
+    "name",
+    "surname",
+    "fecha_nacimiento",
+    "provincia",
+  ]);
+
+  const comments = user.commentsReceived ?? [];
+  const totalComments = comments.length;
+  const avgRating =
+    totalComments > 0
+      ? Math.round(
+          (comments.reduce((sum, c) => sum + (c.rating ?? 0), 0) /
+            totalComments) *
+            10,
+        ) / 10
+      : 0;
+
+  const { commentsReceived, _count, ...publicFields } = user;
+
+  // Visitantes sin sesión (modo invitado): minimización de datos (RGPD art. 5.1.c).
+  // Fecha de nacimiento, género y ubicación solo se muestran a usuarios registrados.
+  if (isAnonymousRequest(req)) {
+    for (const field of ANONYMOUS_HIDDEN_PROFILE_FIELDS) {
+      delete publicFields[field];
+    }
+  }
+
+  return res.status(200).send({
+    status: "Success",
+    user: {
+      ...publicFields,
+      cars: user.cars,
+      stats: {
+        avg_rating: avgRating,
+        total_comments: totalComments,
+        events_joined: _count?.eventParticipations ?? 0,
+      },
+      recent_comments: comments
+        .sort((a, b) => b.id_comment.localeCompare(a.id_comment))
+        .slice(0, 5),
+    },
+  });
+});
+
+/**
+ * Listado administrativo de todos los usuarios (solo admin).
+ */
+const getAllUsers = async (req, res) => {
+  try {
+    const users = await prisma.user.findMany({
+      include: { role: true },
+    });
+    const decryptedRows = users.map((r) => {
+      const decrypted = cryptoUtils.decryptFields(
+        r,
+        cryptoUtils.USER_SENSITIVE_FIELDS,
+      );
+      return { ...decrypted, role: r.role?.name ?? "user" };
+    });
+    return res.status(200).json(UserDTO.toAdminList(decryptedRows));
+  } catch (error) {
+    console.error("Error fetching users:", error);
+    return res
+      .status(500)
+      .json({ status: "Error", message: "Failed to fetch users" });
+  }
+};
+
+/**
+ * Consulta privada de perfil de usuario por ID (solo propietario o admin).
+ */
+const getUserById = async (req, res) => {
+  const { id } = req.params;
+  const isOwnerOrAdmin =
+    String(req.user?.id) === String(id) || req.user?.role?.name === "admin";
+  if (!isOwnerOrAdmin) {
+    return res.status(403).json({
+      status: "Error",
+      message: "No tienes autorización para acceder a este perfil de usuario.",
+    });
+  }
+
+  try {
+    const findUser = await prisma.user.findUnique({
+      where: { id },
+      include: { role: true },
+    });
+    if (!findUser) {
+      return res
+        .status(404)
+        .json({ status: "Error", message: "User not found" });
+    }
+    const decrypted = cryptoUtils.decryptFields(
+      findUser,
+      cryptoUtils.USER_SENSITIVE_FIELDS,
+    );
+    return res.status(200).json(
+      UserDTO.toPrivate({
+        ...decrypted,
+        role: findUser.role?.name ?? "user",
+      }),
+    );
+  } catch (error) {
+    console.error("Error fetching user:", error);
+    return res
+      .status(500)
+      .json({ status: "Error", message: "Failed to fetch user" });
+  }
+};
 
 export const methods = {
+  getAllUsers,
+  getUserById,
   updateUserPatch,
   removeUser,
   getUserInfo,
   updateMyUserPatch,
   getMyUserInfo,
   getUniqueUsersByLocation,
+  getPublicUserInfo,
+  getPublicUsersBatch,
+  getPublicUserProfile,
 };
