@@ -3,6 +3,7 @@ import prisma from "../lib/prisma.js";
 import { EnterpriseSchemas } from "../schemas/enterprise.js";
 import { methods as utils } from "../utils/hashing.js";
 import { EnterpriseUser } from "../domain/EnterpriseUser.js";
+import { eventBus } from "../services/eventBus.js";
 
 dotenv.config();
 
@@ -193,6 +194,9 @@ async function createEnterpriseByAdmin(req, res) {
         role_id: 3,
       },
     });
+
+    // Aviso al administrador (Telegram) vía carpooling-notifications
+    eventBus.enterpriseCreated(enterprise, "admin").catch(() => {});
 
     const domainEntity = new EnterpriseUser(enterprise);
 

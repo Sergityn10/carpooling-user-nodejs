@@ -191,6 +191,8 @@ En producción, los errores **no operacionales** (bugs) devuelven siempre:
 | errorCode                | Mensaje del Backend                                                                          | Descripción                                     |
 | ------------------------ | -------------------------------------------------------------------------------------------- | ----------------------------------------------- |
 | `UNAUTHORIZED`           | No se ha podido identificar tu sesión. Inicia sesión de nuevo.                               | No hay usuario en `req.user` o cookie inválida  |
+| `AUTH_REQUIRED`          | Necesitas iniciar sesión para acceder a este recurso.                                        | La petición no trae ninguna sesión (modo invitado). El frontend muestra "Crea una cuenta o inicia sesión" |
+| `TOKEN_INVALID`          | Token inválido o expirado.                                                                   | Trae sesión pero no es válida o ha caducado     |
 | `INVALID_CREDENTIALS`    | La contraseña introducida no es correcta. Inténtalo de nuevo.                                | Password incorrecta en login                    |
 | `GOOGLE_TOKEN_INVALID`   | El token de Google no es válido o ha expirado. Cierra sesión en Google e inténtalo de nuevo. | Verificación de `id_token` de Google fallida    |
 | `GOOGLE_PAYLOAD_MISSING` | No se pudo obtener la información de tu cuenta de Google. Inténtalo de nuevo.                | Google no devolvió payload tras verificar token |

@@ -18,6 +18,15 @@ import {
 import { GoogleMapsProvider } from "../providers/google-maps.js";
 import { methods as cryptoUtils } from "../utils/crypto.js";
 import { enterpriseAuthorization } from "../middlewares/enterpriseAuthorization.js";
+import { isAnonymousRequest } from "../middlewares/publicAccess.js";
+import { invalidateUserFeed } from "../services/eventDiscoveryService.js";
+import { recordParticipation } from "../services/eventPredictionService.js";
+import {
+  PUBLIC_SERVICE_EVENT_WHERE,
+  canAccessServiceEvent,
+  findServiceEventByLinkKey,
+  isPrivateServiceEvent,
+} from "../services/eventVisibilityService.js";
 dotenv.config();
 
 function generateUniqueCode() {
@@ -74,6 +83,7 @@ const getAllEvents = catchAsync(async (req, res, next) => {
         { end_at: null, start_at: { gte: new Date() } },
       ],
       status: { in: ["approved", "requested"] },
+      ...PUBLIC_SERVICE_EVENT_WHERE,
     };
     if (search) {
       serviceWhere.AND = [
@@ -226,7 +236,15 @@ const getEventById = catchAsync(async (req, res, next) => {
     });
 
     if (serviceEvent) {
-      event = mapServiceEventToStandardEvent(serviceEvent);
+      // Evento privado: solo admin, organización dueña o participantes (si no, 404)
+      const allowed = await canAccessServiceEvent(serviceEvent, {
+        user,
+        enterprise,
+        isAdmin: req.isAdmin,
+      });
+      if (allowed) {
+        event = mapServiceEventToStandardEvent(serviceEvent);
+      }
     }
   }
 
@@ -244,7 +262,41 @@ const getEventById = catchAsync(async (req, res, next) => {
     user?.company_id && String(event.company_id) === String(user.company_id);
   const isOrganizer = Boolean(isAdmin || isOwnerEnterprise || isOwnerUserCompany);
 
-  // 4. Obtener participantes inscritos en el evento (de la base de datos de usuarios)
+  // 4. Visitantes sin sesión (modo invitado): solo el número de asistentes.
+  // Quién asiste a un evento y desde dónde es dato personal: no se expone
+  // de forma anónima (RGPD art. 5.1.c, minimización de datos). Tampoco el
+  // email y teléfono directos del organizador: pueden ser los de una persona.
+  if (!user && !enterprise) {
+    const totalParticipants = isPlatformEvent
+      ? await prisma.eventParticipant.count({ where: { event_id: id } })
+      : await prisma.serviceEventParticipant.count({
+          where: { service_event_id: id },
+        });
+
+    const publicEvent = { ...event };
+    if (publicEvent.enterprise) {
+      const { email: _email, phone: _phone, ...publicEnterprise } =
+        publicEvent.enterprise;
+      publicEvent.enterprise = publicEnterprise;
+    }
+
+    return res.status(200).send({
+      status: "Success",
+      event: {
+        ...publicEvent,
+        has_joined: false,
+        is_organizer: false,
+        total_participants: totalParticipants,
+        participants: [],
+      },
+      participants: [],
+      total_participants: totalParticipants,
+      has_joined: false,
+      is_organizer: false,
+    });
+  }
+
+  // 5. Obtener participantes inscritos en el evento (de la base de datos de usuarios)
   let participantsList = [];
   const participantSelect = {
     id: true,
@@ -300,12 +352,12 @@ const getEventById = catchAsync(async (req, res, next) => {
 
   const totalParticipants = participantsList.length;
 
-  // 5. Estado de sesión del usuario con respecto al evento
+  // 6. Estado de sesión del usuario con respecto al evento
   const hasJoined = user
     ? participantsList.some((p) => String(p.id) === String(user.id))
     : false;
 
-  // 6. Ensamblado de propiedades completas y métricas organizacionales
+  // 7. Ensamblado de propiedades completas y métricas organizacionales
   const enrichedEvent = {
     ...event,
     has_joined: hasJoined,
@@ -347,15 +399,28 @@ const getEventByCode = catchAsync(async (req, res, next) => {
   }
 
   // Fallback a eventos corporativos (por código ORG-XXXXXXXX o prefijo de ID)
+  // Los eventos privados no se resuelven por código (solo con su enlace privado),
+  // salvo para quien ya tiene acceso. El prefijo exige 8 caracteres (ORG-XXXXXXXX).
   const cleanCode = trimmedCode.replace(/^ORG-/i, "");
-  const serviceEvent = await prisma.serviceEvent.findFirst({
-    where: {
-      OR: [{ id: trimmedCode }, { id: { startsWith: cleanCode } }],
-    },
+  const codeConditions = [{ id: trimmedCode }];
+  if (cleanCode.length >= 8) {
+    codeConditions.push({ id: { startsWith: cleanCode.toLowerCase() } });
+  }
+  const candidate = await prisma.serviceEvent.findFirst({
+    where: { OR: codeConditions },
     include: {
       enterprise: true,
     },
   });
+
+  const serviceEvent =
+    candidate &&
+    (await canAccessServiceEvent(candidate, {
+      user: req.user,
+      isAdmin: req.isAdmin,
+    }))
+      ? candidate
+      : null;
 
   if (serviceEvent) {
     event = mapServiceEventToStandardEvent(serviceEvent);
@@ -551,6 +616,7 @@ const createEvent = catchAsync(async (req, res, next) => {
     event.name,
     event.company_id || event.enterprise_id,
     event.unique_code,
+    req.user?.id ?? null,
   );
 
   return res.status(201).send({
@@ -936,6 +1002,8 @@ const joinEvent = catchAsync(async (req, res, next) => {
     });
 
     await eventBus.platformEventJoined(id, userId);
+    await invalidateUserFeed(userId);
+    await recordParticipation({ eventId: id, kind: "platform_event", userId, action: "join" });
 
     if (event.chat_id) {
       const userToken = req.headers.authorization?.replace("Bearer ", "");
@@ -954,7 +1022,12 @@ const joinEvent = catchAsync(async (req, res, next) => {
     where: { id },
   });
 
-  if (!serviceEvent) {
+  // A un evento privado solo se une quien llega con el enlace privado (joinEventByLink)
+  if (
+    !serviceEvent ||
+    (isPrivateServiceEvent(serviceEvent) &&
+      !(await canAccessServiceEvent(serviceEvent, { user: req.user })))
+  ) {
     return next(new AppError("Event not found", 404, "EVENT_NOT_FOUND"));
   }
 
@@ -975,6 +1048,8 @@ const joinEvent = catchAsync(async (req, res, next) => {
   });
 
   await eventBus.platformEventJoined(id, userId);
+  await invalidateUserFeed(userId);
+  await recordParticipation({ eventId: id, kind: "service_event", userId, action: "join" });
 
   return res
     .status(201)
@@ -1003,6 +1078,8 @@ const leaveEvent = catchAsync(async (req, res, next) => {
     });
 
     await eventBus.platformEventLeft(id, userId);
+    await invalidateUserFeed(userId);
+    await recordParticipation({ eventId: id, kind: "platform_event", userId, action: "leave" });
 
     if (event.chat_id) {
       const userToken = req.headers.authorization?.replace("Bearer ", "");
@@ -1043,10 +1120,128 @@ const leaveEvent = catchAsync(async (req, res, next) => {
   });
 
   await eventBus.platformEventLeft(id, userId);
+  await invalidateUserFeed(userId);
+  await recordParticipation({ eventId: id, kind: "service_event", userId, action: "leave" });
 
   return res
     .status(200)
     .send({ status: "Success", message: "Left event successfully" });
+});
+
+const LINK_EVENT_INCLUDE = {
+  enterprise: { select: { id: true, name: true, logo: true, website: true } },
+};
+
+/**
+ * GET /api/events/link/:key — Resuelve un evento a partir de su enlace para compartir.
+ * key = slug (solo eventos públicos) o share_token (públicos y privados).
+ * Accesible sin sesión: devuelve los datos del evento y el número de asistentes,
+ * nunca la lista de participantes.
+ */
+const getEventByLink = catchAsync(async (req, res, next) => {
+  const resolved = await findServiceEventByLinkKey(
+    req.params.key,
+    LINK_EVENT_INCLUDE,
+  );
+  if (!resolved) {
+    return next(new AppError("Event not found", 404, "EVENT_NOT_FOUND"));
+  }
+
+  const { serviceEvent } = resolved;
+  const [totalParticipants, membership] = await Promise.all([
+    prisma.serviceEventParticipant.count({
+      where: { service_event_id: serviceEvent.id },
+    }),
+    req.user?.id
+      ? prisma.serviceEventParticipant.findUnique({
+          where: {
+            user_id_service_event_id: {
+              user_id: req.user.id,
+              service_event_id: serviceEvent.id,
+            },
+          },
+          select: { user_id: true },
+        })
+      : Promise.resolve(null),
+  ]);
+
+  const hasJoined = Boolean(membership);
+  const event = mapServiceEventToStandardEvent(serviceEvent);
+
+  return res.status(200).send({
+    status: "Success",
+    event: {
+      ...event,
+      total_participants: totalParticipants,
+      has_joined: hasJoined,
+    },
+    has_joined: hasJoined,
+    // En eventos privados hay que unirse para ver viajes y solicitudes
+    requires_join: isPrivateServiceEvent(serviceEvent) && !hasJoined,
+  });
+});
+
+/**
+ * POST /api/events/link/:key/join — Une al usuario autenticado al evento del enlace.
+ * Es idempotente: si ya estaba unido responde 200 sin error.
+ */
+const joinEventByLink = catchAsync(async (req, res, next) => {
+  const resolved = await findServiceEventByLinkKey(req.params.key);
+  if (!resolved) {
+    return next(new AppError("Event not found", 404, "EVENT_NOT_FOUND"));
+  }
+
+  const { serviceEvent } = resolved;
+  const userId = req.user.id;
+  const where = {
+    user_id_service_event_id: {
+      user_id: userId,
+      service_event_id: serviceEvent.id,
+    },
+  };
+
+  const existing = await prisma.serviceEventParticipant.findUnique({ where });
+  if (existing) {
+    return res.status(200).send({
+      status: "Success",
+      message: "Already joined this event",
+      event_id: serviceEvent.id,
+      already_joined: true,
+    });
+  }
+
+  try {
+    await prisma.serviceEventParticipant.create({
+      data: { user_id: userId, service_event_id: serviceEvent.id },
+    });
+  } catch (error) {
+    // Doble clic / peticiones concurrentes: la clave primaria ya existe
+    if (error?.code === "P2002") {
+      return res.status(200).send({
+        status: "Success",
+        message: "Already joined this event",
+        event_id: serviceEvent.id,
+        already_joined: true,
+      });
+    }
+    throw error;
+  }
+
+  await eventBus.platformEventJoined(serviceEvent.id, userId);
+  await invalidateUserFeed(userId);
+  await recordParticipation({
+    eventId: serviceEvent.id,
+    kind: "service_event",
+    userId,
+    action: "join",
+  });
+
+  return res.status(201).send({
+    status: "Success",
+    message: "Joined event successfully",
+    event_id: serviceEvent.id,
+    already_joined: false,
+  });
 });
 
 const PUBLIC_PARTICIPANT_SELECT = {
@@ -1061,18 +1256,48 @@ const PRIVATE_PARTICIPANT_SELECT = {
   provincia: true,
 };
 
-const buildParticipantsHandler = (userSelect) =>
+/**
+ * @param {object} userSelect - Campos del usuario a devolver por participante.
+ * @param {object} [options]
+ * @param {boolean} [options.hideForAnonymous] - Si es true, a un visitante sin
+ *   sesión (modo invitado) solo se le devuelve el número de asistentes: quién
+ *   asiste a un evento es dato personal (RGPD art. 5.1.c).
+ */
+const buildParticipantsHandler = (userSelect, { hideForAnonymous = false } = {}) =>
   catchAsync(async (req, res, next) => {
     const { id } = req.params;
+    const hideIdentities = hideForAnonymous && isAnonymousRequest(req);
 
     const event = await prisma.platformEvent.findUnique({ where: { id } });
     if (!event) {
       // Verificar si es un evento de servicio corporativo
-      const isService = await prisma.serviceEvent.findUnique({
+      const serviceEvent = await prisma.serviceEvent.findUnique({
         where: { id },
-        select: { id: true },
+        select: { id: true, visibility: true, enterprise_id: true },
       });
+      let enterprise = req.enterprise || null;
+      if (serviceEvent && isPrivateServiceEvent(serviceEvent) && !enterprise) {
+        enterprise = (await enterpriseAuthorization.reviseEnterprise(req)) || null;
+      }
+      const isService =
+        serviceEvent &&
+        (await canAccessServiceEvent(serviceEvent, {
+          user: req.user,
+          enterprise,
+          isAdmin: req.isAdmin,
+        }));
       if (isService) {
+        if (hideIdentities) {
+          const total = await prisma.serviceEventParticipant.count({
+            where: { service_event_id: id },
+          });
+          return res.status(200).send({
+            status: "Success",
+            participants: [],
+            total_participants: total,
+          });
+        }
+
         const serviceParticipants =
           await prisma.serviceEventParticipant.findMany({
             where: { service_event_id: id },
@@ -1098,9 +1323,21 @@ const buildParticipantsHandler = (userSelect) =>
         return res.status(200).send({
           status: "Success",
           participants: decryptedList,
+          total_participants: decryptedList.length,
         });
       }
       return next(new AppError("Event not found", 404, "EVENT_NOT_FOUND"));
+    }
+
+    if (hideIdentities) {
+      const total = await prisma.eventParticipant.count({
+        where: { event_id: id },
+      });
+      return res.status(200).send({
+        status: "Success",
+        participants: [],
+        total_participants: total,
+      });
     }
 
     const participants = await prisma.eventParticipant.findMany({
@@ -1127,11 +1364,13 @@ const buildParticipantsHandler = (userSelect) =>
     return res.status(200).send({
       status: "Success",
       participants: decryptedParticipants,
+      total_participants: decryptedParticipants.length,
     });
   });
 
 const getEventParticipants = buildParticipantsHandler(
   PUBLIC_PARTICIPANT_SELECT,
+  { hideForAnonymous: true },
 );
 
 const getEventParticipantsDetailed = buildParticipantsHandler(
@@ -1220,4 +1459,6 @@ export const methods = {
   getEventParticipantsDetailed,
   getMyJoinedEvents,
   getMyEnterpriseEvents,
+  getEventByLink,
+  joinEventByLink,
 };

@@ -4,6 +4,13 @@ import { methods as enterprise } from "../controllers/enterprise.js";
 import { methods as walletConfig } from "../controllers/walletConfig.js";
 import { methods as payment } from "../controllers/payment.js";
 import { methods as account } from "../controllers/account.js";
+import { adminPredictions } from "../controllers/adminPredictions.js";
+import { validateRequest } from "../middlewares/validateRequest.js";
+import {
+  predictionAccuracyQuerySchema,
+  predictionEventsQuerySchema,
+  uuidParamSchema,
+} from "../schemas/adminPredictions.js";
 
 const router = Router();
 
@@ -110,6 +117,36 @@ router.delete(
   "/accounts/:stripeAccountId",
   authorization.onlyAdmin,
   account.deleteAccount,
+);
+
+// --- Predicciones (supervisión de prediction-service) ---
+router.get(
+  "/predictions/events",
+  authorization.onlyAdmin,
+  validateRequest(predictionEventsQuerySchema, "query"),
+  adminPredictions.listEvents,
+);
+router.get(
+  "/predictions/models",
+  authorization.onlyAdmin,
+  adminPredictions.getModels,
+);
+router.get(
+  "/predictions/accuracy",
+  authorization.onlyAdmin,
+  validateRequest(predictionAccuracyQuerySchema, "query"),
+  adminPredictions.getAccuracy,
+);
+router.post(
+  "/predictions/train",
+  authorization.onlyAdmin,
+  adminPredictions.train,
+);
+router.post(
+  "/predictions/events/:id/refresh",
+  authorization.onlyAdmin,
+  validateRequest(uuidParamSchema, "params"),
+  adminPredictions.refreshEvent,
 );
 
 export default router;

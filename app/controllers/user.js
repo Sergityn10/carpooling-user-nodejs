@@ -12,6 +12,7 @@ import AppError from "../utils/appError.js";
 import catchAsync from "../utils/catchAsync.js";
 import { eventBus } from "../services/eventBus.js";
 import { UserDTO } from "../dto/userDto.js";
+import { isAnonymousRequest } from "../middlewares/publicAccess.js";
 import Stripe from "stripe";
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
 
@@ -380,7 +381,6 @@ const getUserInfo = catchAsync(async (req, res, next) => {
       select: { id: true, balance: true, status: true },
     }),
   ]);
-  console.log(stripeAccount);
 
   const numOpinions = receivedComments.length;
   const averageRating =
@@ -783,6 +783,13 @@ const getPublicUsersBatch = catchAsync(async (req, res, next) => {
   return res.status(200).send({ status: "Success", users: decryptedUsers });
 });
 
+const ANONYMOUS_HIDDEN_PROFILE_FIELDS = [
+  "fecha_nacimiento",
+  "genero",
+  "ciudad",
+  "provincia",
+];
+
 const getPublicUserProfile = catchAsync(async (req, res, next) => {
   const { id } = req.params;
 
@@ -851,6 +858,14 @@ const getPublicUserProfile = catchAsync(async (req, res, next) => {
       : 0;
 
   const { commentsReceived, _count, ...publicFields } = user;
+
+  // Visitantes sin sesión (modo invitado): minimización de datos (RGPD art. 5.1.c).
+  // Fecha de nacimiento, género y ubicación solo se muestran a usuarios registrados.
+  if (isAnonymousRequest(req)) {
+    for (const field of ANONYMOUS_HIDDEN_PROFILE_FIELDS) {
+      delete publicFields[field];
+    }
+  }
 
   return res.status(200).send({
     status: "Success",

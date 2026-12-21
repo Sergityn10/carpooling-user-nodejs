@@ -160,14 +160,39 @@ async function tryRefreshAccessToken(req, res) {
   }
 }
 
-function send401(res, message = "Token invÃ¡lido o expirado.") {
+/**
+ * Códigos de 401 que el frontend usa para decidir qué mostrar:
+ * - AUTH_REQUIRED: la petición no trae ninguna sesión (p. ej. modo invitado)
+ *   → mostrar "Crea una cuenta o inicia sesión para continuar".
+ * - TOKEN_INVALID: trae una sesión, pero no es válida o ha caducado
+ *   → volver a iniciar sesión.
+ */
+const AUTH_ERROR_CODES = Object.freeze({
+  AUTH_REQUIRED: "AUTH_REQUIRED",
+  TOKEN_INVALID: "TOKEN_INVALID",
+});
+
+function hasSessionCredentials(req) {
+  return Boolean(
+    getBearerTokenFromReq(req) ||
+      req?.cookies?.access_token ||
+      req?.cookies?.enterprise_access_token ||
+      req?.cookies?.refresh_token,
+  );
+}
+
+function send401(
+  res,
+  message = "Token invÃ¡lido o expirado.",
+  code = AUTH_ERROR_CODES.TOKEN_INVALID,
+) {
   res.clearCookie("access_token", {
     httpOnly: true,
     secure: isProduction,
     sameSite: isProduction ? "none" : "lax",
     path: "/",
   });
-  return res.status(401).send({ status: "Error", message });
+  return res.status(401).send({ status: "Error", code, message });
 }
 
 function shouldProactivelyRefresh(decoded) {
@@ -213,6 +238,17 @@ async function silentlyRefreshAccessToken(req, res, user) {
 }
 
 async function authenticate(req, res) {
+  if (!hasSessionCredentials(req)) {
+    return {
+      user: null,
+      error: send401(
+        res,
+        "Necesitas iniciar sesión para acceder a este recurso.",
+        AUTH_ERROR_CODES.AUTH_REQUIRED,
+      ),
+    };
+  }
+
   let user;
   let expired = false;
   let decoded = null;
@@ -290,9 +326,20 @@ async function onlyUser(req, res, next) {
   }
 }
 
+/**
+ * Autenticación opcional para endpoints públicos de solo lectura.
+ * Nunca responde 401: sin sesión (o con una sesión inválida) la petición
+ * continúa como anónima. Si el access token ha caducado pero el refresh token
+ * es válido, renueva la sesión para no tratar como invitado a quien no lo es.
+ */
 async function tryAuthenticate(req, res, next) {
   try {
-    const user = (await reviseBearer(req)) || (await reviseCookie(req));
+    let user = null;
+    try {
+      user = (await reviseBearer(req)) || (await reviseCookie(req));
+    } catch (e) {
+      if (e.isExpired) user = await tryRefreshAccessToken(req, res);
+    }
     if (user) {
       req.user = user;
       if (user?.isEnterprise) {

@@ -13,19 +13,20 @@ function getBearerToken(req) {
 }
 
 /**
- * Revisa la identidad de una empresa/organización mediante cookie o Bearer token.
- * Valida que la empresa exista, esté activa y no esté eliminada lógicamente.
- * @param {object} req 
- * @returns {Promise<object|false>}
+ * Motivos por los que no se resuelve una organización:
+ * - "unauthenticated": no hay token, es inválido/caducado o no corresponde a ninguna organización
+ *   → la sesión debe renovarse (401).
+ * - "inactive": la organización existe pero está suspendida o dada de baja (403).
+ * - "error": fallo inesperado al verificar.
  */
-async function reviseEnterprise(req) {
+async function resolveEnterprise(req) {
   try {
     const token =
       req.cookies?.enterprise_access_token ||
       getBearerToken(req) ||
       req.cookies?.access_token;
 
-    if (!token) return false;
+    if (!token) return { enterprise: null, reason: "unauthenticated" };
 
     let decoded;
     try {
@@ -33,14 +34,16 @@ async function reviseEnterprise(req) {
         algorithms: [JWT_ALGORITHM],
       });
     } catch (_err) {
-      return false;
+      return { enterprise: null, reason: "unauthenticated" };
     }
 
     const enterpriseId = decoded?.enterprise_id;
     const userId = decoded?.userId;
     const email = decoded?.email;
 
-    if (!enterpriseId && !userId && !email) return false;
+    if (!enterpriseId && !userId && !email) {
+      return { enterprise: null, reason: "unauthenticated" };
+    }
 
     const enterpriseAuthSelect = {
       id: true,
@@ -112,29 +115,54 @@ async function reviseEnterprise(req) {
       }
     }
 
-    if (!enterprise) return false;
+    if (!enterprise) return { enterprise: null, reason: "unauthenticated" };
 
     // Si la organización está eliminada o suspendida, no se permite acceso
     if (enterprise.is_deleted || !enterprise.is_active) {
-      return false;
+      return { enterprise: null, reason: "inactive" };
     }
 
-    return enterprise;
+    return { enterprise, reason: null };
   } catch (error) {
     console.error("Error al verificar autenticación de empresa:", error);
-    return false;
+    return { enterprise: null, reason: "error" };
   }
 }
 
 /**
+ * Revisa la identidad de una empresa/organización mediante cookie o Bearer token.
+ * Valida que la empresa exista, esté activa y no esté eliminada lógicamente.
+ * @param {object} req
+ * @returns {Promise<object|false>}
+ */
+async function reviseEnterprise(req) {
+  const { enterprise } = await resolveEnterprise(req);
+  return enterprise || false;
+}
+
+/**
  * Middleware para asegurar que la solicitud proviene de una Organización autenticada y activa.
+ * Responde 401 si la sesión falta o ha caducado (el cliente debe volver a iniciar sesión)
+ * y 403 si la organización está suspendida o dada de baja.
  */
 async function isEnterpriseLoged(req, res, next) {
-  const enterprise = await reviseEnterprise(req);
+  const { enterprise, reason } = await resolveEnterprise(req);
   if (!enterprise) {
-    return res.status(403).json({
+    if (reason === "inactive") {
+      return res.status(403).json({
+        status: "Error",
+        message: "Acceso denegado. Se requiere cuenta de organización activa.",
+      });
+    }
+    if (reason === "error") {
+      return res.status(500).json({
+        status: "Error",
+        message: "No se pudo verificar la sesión de la organización.",
+      });
+    }
+    return res.status(401).json({
       status: "Error",
-      message: "Acceso denegado. Se requiere cuenta de organización activa.",
+      message: "Sesión de organización no válida o caducada. Vuelve a iniciar sesión.",
     });
   }
 

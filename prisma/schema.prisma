@@ -45,6 +45,11 @@ enum EstadoDisponibilidad {
   Ocupado
 }
 
+enum EventVisibility {
+  PUBLIC
+  PRIVATE
+}
+
 enum ServiceEventStatus {
   draft
   requested
@@ -115,6 +120,12 @@ enum EnterpriseMemberStatus {
   ACTIVE
   INVITED
   SUSPENDED
+}
+
+enum EventAlertType {
+  TAG
+  ZONE
+  ORGANIZER
 }
 
 enum FeedbackCategory {
@@ -198,6 +209,8 @@ model User {
   enterpriseMemberships EnterpriseMember[]
   legalConsents        LegalConsent[]
   feedbacks            Feedback[]
+  interests            UserInterest[]
+  eventAlerts          EventAlert[]
 
   @@index([role_id])
   @@map("users")
@@ -454,12 +467,21 @@ model ServiceEvent {
   attendees_estimate Int?
   notes              String?            @db.Text
   image              String?            @db.LongText
+  // PUBLIC: visible en listados y descubrimiento. PRIVATE: solo accesible por enlace privado (share_token)
+  visibility         EventVisibility    @default(PUBLIC)
+  // Enlace legible para eventos públicos: /e/:slug
+  slug               String?            @unique @db.VarChar(160)
+  // Token secreto del enlace privado: /e/:share_token (regenerable por la organización)
+  share_token        String?            @unique @db.VarChar(64)
+  // Código corto tecleable (8 caracteres, se muestra XXXX-XXXX). Mismo acceso que share_token
+  join_code          String?            @unique @db.VarChar(12)
   created_at         DateTime           @default(now())
   updated_at         DateTime           @updatedAt
 
   enterprise Enterprise @relation(fields: [enterprise_id], references: [id], onDelete: Cascade, onUpdate: Cascade)
   participants ServiceEventParticipant[]
 
+  @@index([visibility])
   @@index([enterprise_id])
   @@index([enterprise_id, created_at])
   @@index([status])
@@ -673,9 +695,25 @@ model Tag {
   description String?  @db.VarChar(255)
   created_at  DateTime @default(now())
 
-  events EventTag[]
+  events        EventTag[]
+  interestedBy  UserInterest[]
+  eventAlerts   EventAlert[]
 
   @@map("tags")
+}
+
+// Intereses declarados por el usuario (tags) para el feed "Descubrir"
+model UserInterest {
+  user_id    String   @db.VarChar(36)
+  tag_id     Int
+  created_at DateTime @default(now())
+
+  user User @relation(fields: [user_id], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  tag  Tag  @relation(fields: [tag_id], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@id([user_id, tag_id])
+  @@index([tag_id])
+  @@map("user_interests")
 }
 
 model EventTag {
@@ -761,5 +799,75 @@ model Feedback {
   @@map("feedbacks")
 }
 
+// Alertas de eventos guardadas por el usuario (STI: TAG | ZONE | ORGANIZER)
+model EventAlert {
+  id           String         @id @default(uuid()) @db.VarChar(36)
+  user_id      String         @db.VarChar(36)
+  type         EventAlertType
+  tag_id       Int?
+  organizer_id String?        @db.VarChar(36)
+  center_lat   Decimal?       @db.Decimal(10, 7)
+  center_lng   Decimal?       @db.Decimal(10, 7)
+  radius_km    Float?
+  min_lat      Decimal?       @db.Decimal(10, 7)
+  max_lat      Decimal?       @db.Decimal(10, 7)
+  min_lng      Decimal?       @db.Decimal(10, 7)
+  max_lng      Decimal?       @db.Decimal(10, 7)
+  label        String?        @db.VarChar(255)
+  active       Boolean        @default(true)
+  created_at   DateTime       @default(now())
+  updated_at   DateTime       @updatedAt
 
+  user User @relation(fields: [user_id], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  tag  Tag? @relation(fields: [tag_id], references: [id], onDelete: Cascade, onUpdate: Cascade)
 
+  @@index([type, active, tag_id])
+  @@index([type, active, organizer_id])
+  @@index([type, active, min_lat, max_lat])
+  @@index([user_id])
+  @@map("event_alerts")
+}
+
+// Registro idempotente: un evento solo dispara alertas una vez
+model EventAlertDispatch {
+  event_id      String   @id @db.VarChar(36)
+  event_type    String   @db.VarChar(30)
+  recipients    Int      @default(0)
+  dispatched_at DateTime @default(now())
+
+  @@map("event_alert_dispatches")
+}
+
+// Predicciones generadas por prediction-service (caché + histórico para medir el error)
+model EventPrediction {
+  id                   String   @id @default(uuid()) @db.VarChar(36)
+  event_id             String   @db.VarChar(36)
+  event_kind           String   @db.VarChar(30)
+  target               String   @db.VarChar(50)
+  horizon_days         Float
+  value                Float
+  p10                  Float
+  p90                  Float
+  current_participants Int      @default(0)
+  model_type           String   @db.VarChar(50)
+  model_version        String   @db.VarChar(50)
+  created_at           DateTime @default(now())
+
+  @@index([event_id, target, created_at])
+  @@index([created_at])
+  @@map("event_predictions")
+}
+
+// Altas y bajas con fecha: permite reconstruir los participantes "a fecha t"
+// (event_participants pierde las bajas al borrar la fila)
+model EventParticipationLog {
+  id         BigInt   @id @default(autoincrement())
+  event_id   String   @db.VarChar(36)
+  event_kind String   @db.VarChar(30)
+  user_id    String   @db.VarChar(36)
+  action     String   @db.VarChar(10)
+  at         DateTime @default(now())
+
+  @@index([event_id, at])
+  @@map("event_participation_log")
+}

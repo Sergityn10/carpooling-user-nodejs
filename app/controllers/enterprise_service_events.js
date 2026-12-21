@@ -4,6 +4,14 @@ import { ServiceEventSchemas } from "../schemas/service_event.js";
 import { GoogleMapsProvider } from "../providers/google-maps.js";
 import parseUTCDate from "../utils/parseUTCDate.js";
 import { eventBus } from "../services/eventBus.js";
+import {
+  EVENT_VISIBILITY,
+  buildShareInfo,
+  ensureShareFields,
+  generateShareToken,
+  generateUniqueJoinCode,
+  generateUniqueSlug,
+} from "../services/eventVisibilityService.js";
 
 dotenv.config();
 
@@ -76,10 +84,19 @@ async function create(req, res) {
     }
   }
 
+  const visibility = ev.visibility || EVENT_VISIBILITY.PUBLIC;
+  const slug = await generateUniqueSlug(title, start_at);
+  const share_token = generateShareToken();
+  const join_code = await generateUniqueJoinCode();
+
   try {
     const created = await prisma.serviceEvent.create({
       data: {
         enterprise_id: enterpriseId,
+        visibility,
+        slug,
+        share_token,
+        join_code,
         title,
         description,
         start_at,
@@ -125,6 +142,7 @@ async function create(req, res) {
       location: created.address_line1,
       startDate: created.start_at,
       endDate: created.end_at,
+      share: buildShareInfo(created),
     };
 
     return res.status(201).send({
@@ -211,6 +229,7 @@ async function list(req, res) {
         _count: {
           participants: count,
         },
+        share: buildShareInfo(ev),
       };
     });
 
@@ -276,7 +295,7 @@ async function getById(req, res) {
   }
 
   try {
-    const row = await prisma.serviceEvent.findFirst({
+    let row = await prisma.serviceEvent.findFirst({
       where: { id, enterprise_id: enterprise.id },
       include: {
         _count: {
@@ -284,6 +303,22 @@ async function getById(req, res) {
         },
       },
     });
+
+    if (row && (!row.slug || !row.share_token || !row.join_code)) {
+      // Eventos creados antes de existir los enlaces: se generan al consultarlos.
+      // No es bloqueante: si falla, el evento se devuelve igualmente sin enlace.
+      try {
+        const withShare = await ensureShareFields(row);
+        row = {
+          ...row,
+          slug: withShare.slug,
+          share_token: withShare.share_token,
+          join_code: withShare.join_code,
+        };
+      } catch (shareError) {
+        console.error("No se pudo generar el enlace del evento", { id, shareError });
+      }
+    }
 
     if (row) {
       const count = row._count?.participants ?? 0;
@@ -306,6 +341,7 @@ async function getById(req, res) {
         _count: {
           participants: count,
         },
+        share: buildShareInfo(row),
       };
 
       return res
@@ -417,9 +453,19 @@ async function patch(req, res) {
         .send({ status: "Error", message: "Service event not found" });
     }
 
-    const refreshed = await prisma.serviceEvent.findFirst({
+    let refreshed = await prisma.serviceEvent.findFirst({
       where: { id, enterprise_id: enterprise.id },
     });
+    if (
+      refreshed &&
+      (!refreshed.slug || !refreshed.share_token || !refreshed.join_code)
+    ) {
+      try {
+        refreshed = await ensureShareFields(refreshed);
+      } catch (shareError) {
+        console.error("No se pudo generar el enlace del evento", { id, shareError });
+      }
+    }
 
     const enrichedRefreshed = refreshed
       ? {
@@ -441,6 +487,7 @@ async function patch(req, res) {
           address: refreshed.address_line1 || "",
           startDate: refreshed.start_at,
           endDate: refreshed.end_at,
+          share: buildShareInfo(refreshed),
         }
       : refreshed;
 
@@ -540,6 +587,81 @@ async function getMetrics(req, res) {
   }
 }
 
+/**
+ * Enlace para compartir de un evento de la organización.
+ * Genera slug/share_token si el evento es anterior a esta funcionalidad.
+ */
+async function getShareLink(req, res) {
+  const enterprise = req.enterprise;
+  const id = req.params.id ? String(req.params.id).trim() : "";
+  if (!id) {
+    return res.status(400).send({ status: "Error", message: "Invalid id" });
+  }
+
+  try {
+    const row = await prisma.serviceEvent.findFirst({
+      where: { id, enterprise_id: enterprise.id },
+    });
+    if (!row) {
+      return res
+        .status(404)
+        .send({ status: "Error", message: "Service event not found" });
+    }
+    const withShare = await ensureShareFields(row);
+    return res
+      .status(200)
+      .send({ status: "Success", share: buildShareInfo(withShare) });
+  } catch (error) {
+    console.error("Error obteniendo enlace del evento", { id, error });
+    return res
+      .status(500)
+      .send({ status: "Error", message: "Failed to get share link" });
+  }
+}
+
+/**
+ * Invalida el enlace privado y el código actuales y genera otros nuevos (por si se han
+ * filtrado). El QR del enlace anterior deja de funcionar. Los participantes ya unidos
+ * conservan el acceso.
+ */
+async function regenerateShareLink(req, res) {
+  const enterprise = req.enterprise;
+  const id = req.params.id ? String(req.params.id).trim() : "";
+  if (!id) {
+    return res.status(400).send({ status: "Error", message: "Invalid id" });
+  }
+
+  try {
+    const updated = await prisma.serviceEvent.updateMany({
+      where: { id, enterprise_id: enterprise.id },
+      data: {
+        share_token: generateShareToken(),
+        join_code: await generateUniqueJoinCode(),
+      },
+    });
+    if (updated.count === 0) {
+      return res
+        .status(404)
+        .send({ status: "Error", message: "Service event not found" });
+    }
+    const row = await prisma.serviceEvent.findFirst({
+      where: { id, enterprise_id: enterprise.id },
+    });
+    const withShare = await ensureShareFields(row);
+    return res.status(200).send({
+      status: "Success",
+      message:
+        "Código y enlace regenerados. El código, el enlace y el QR anteriores ya no funcionan.",
+      share: buildShareInfo(withShare),
+    });
+  } catch (error) {
+    console.error("Error regenerando enlace del evento", { id, error });
+    return res
+      .status(500)
+      .send({ status: "Error", message: "Failed to regenerate share link" });
+  }
+}
+
 export const methods = {
   create,
   list,
@@ -547,4 +669,6 @@ export const methods = {
   getMetrics,
   patch,
   remove,
+  getShareLink,
+  regenerateShareLink,
 };

@@ -12,6 +12,9 @@ import errorHandler from "./middlewares/errorHandler.js";
 import AppError from "./utils/appError.js";
 import { generalApiLimiter } from "./middlewares/rateLimiter.js";
 import { paymentEventHandler } from "./services/paymentEventHandler.js";
+import { eventAlertsListener } from "./listeners/eventAlertsListener.js";
+import { predictionListener } from "./listeners/predictionListener.js";
+import { eventPredictionService } from "./services/eventPredictionService.js";
 import { autoCaptureService } from "./services/autoCaptureService.js";
 import webhookRoutes from "./routes/webhook.js";
 import apiRoutes from "./routes/index.js";
@@ -127,7 +130,22 @@ if (process.env.NODE_ENV !== "test") {
     );
   });
 
+  eventAlertsListener.start().catch((err) => {
+    console.error(
+      "[index] Failed to start event alerts listener:",
+      err?.message ?? err,
+    );
+  });
+
+  predictionListener.start().catch((err) => {
+    console.error(
+      "[index] Failed to start prediction listener:",
+      err?.message ?? err,
+    );
+  });
+
   autoCaptureService.startAutoCaptureJob();
+  eventPredictionService.startPredictionRefreshJob();
 }
 
 export default app;

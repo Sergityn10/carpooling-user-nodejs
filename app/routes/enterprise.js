@@ -74,6 +74,16 @@ router.get(
   enterpriseAuthorization.isEnterpriseLoged,
   enterpriseServiceEvents.getMetrics,
 );
+router.get(
+  "/service-events/:id/share",
+  enterpriseAuthorization.isEnterpriseLoged,
+  enterpriseServiceEvents.getShareLink,
+);
+router.post(
+  "/service-events/:id/regenerate-link",
+  enterpriseAuthorization.isEnterpriseLoged,
+  enterpriseServiceEvents.regenerateShareLink,
+);
 router.patch(
   "/service-events/:id",
   enterpriseAuthorization.isEnterpriseLoged,

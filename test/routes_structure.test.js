@@ -31,6 +31,8 @@ const EXPECTED_API_ENDPOINTS = [
   "PATCH /api/users/:id",
   "DELETE /api/users/:id",
   "GET /api/user/my-organizations",
+  "GET /api/user/me/interests",
+  "PUT /api/user/me/interests",
   // Auth
   "POST /api/auth/unified-login",
   "POST /api/auth/login",
@@ -63,6 +65,8 @@ const EXPECTED_API_ENDPOINTS = [
   "GET /api/enterprise/service-events",
   "GET /api/enterprise/service-events/:id",
   "GET /api/enterprise/service-events/:id/metrics",
+  "GET /api/enterprise/service-events/:id/share",
+  "POST /api/enterprise/service-events/:id/regenerate-link",
   "PATCH /api/enterprise/service-events/:id",
   "DELETE /api/enterprise/service-events/:id",
   "GET /api/enterprise/invitations/validate",
@@ -136,11 +140,21 @@ const EXPECTED_API_ENDPOINTS = [
   // Events & Tags
   "GET /api/events/",
   "GET /api/events/nearby",
+  "GET /api/events/discover",
+  "GET /api/events/trending",
+  // Event alerts
+  "GET /api/event-alerts/",
+  "POST /api/event-alerts/",
+  "PATCH /api/event-alerts/:id/active",
+  "DELETE /api/event-alerts/:id",
   "GET /api/events/me/joined",
   "GET /api/events/code/:code",
+  "GET /api/events/link/:key",
+  "POST /api/events/link/:key/join",
   "POST /api/events/",
   "GET /api/events/:id",
   "GET /api/events/:id/details",
+  "GET /api/events/:id/prediction",
   "PATCH /api/events/:id",
   "DELETE /api/events/:id",
   "POST /api/events/:id/join",
@@ -199,6 +213,11 @@ const EXPECTED_API_ENDPOINTS = [
   "GET /api/admin/accounts/:stripeAccountId",
   "PATCH /api/admin/accounts/:stripeAccountId",
   "DELETE /api/admin/accounts/:stripeAccountId",
+  "GET /api/admin/predictions/events",
+  "GET /api/admin/predictions/models",
+  "GET /api/admin/predictions/accuracy",
+  "POST /api/admin/predictions/train",
+  "POST /api/admin/predictions/events/:id/refresh",
   // Feedback
   "GET /api/feedback/categories",
   "GET /api/feedback/mine",
@@ -231,6 +250,7 @@ const KNOWN_API_SUBPREFIXES = [
   "/telegram-info",
   "/admin",
   "/feedback",
+  "/event-alerts",
 ];
 
 function normalizeRouteKey(method, fullPath) {
@@ -333,7 +353,7 @@ describe("Estructura Modular de Rutas (app/routes/)", () => {
     await rabbitmq.close();
   });
 
-  it("debe registrar exactamente los 179 endpoints /api/* esperados sin duplicados ni omisiones", () => {
+  it("debe registrar exactamente los 197 endpoints /api/* esperados sin duplicados ni omisiones", () => {
     const actualRoutes = [
       ...extractRoutesFromRouter(webhookRoutes, "/api/webhook"),
       ...extractRoutesFromRouter(apiRoutes, "/api"),
@@ -361,7 +381,7 @@ describe("Estructura Modular de Rutas (app/routes/)", () => {
       [],
       `Se encontraron rutas inesperadas: ${unexpected.join(", ")}`,
     );
-    assert.equal(normalizedActual.length, 179);
+    assert.equal(normalizedActual.length, 197);
   });
 
   it("debe mantener las rutas estáticas antes que las parametrizadas en cada router", () => {
@@ -378,6 +398,14 @@ describe("Estructura Modular de Rutas (app/routes/)", () => {
     );
     assert.ok(
       eventsOrder.indexOf("GET /me/joined") < eventsOrder.indexOf("GET /:id"),
+    );
+    assert.ok(
+      eventsOrder.indexOf("GET /discover") > -1 &&
+        eventsOrder.indexOf("GET /discover") < eventsOrder.indexOf("GET /:id"),
+    );
+    assert.ok(
+      eventsOrder.indexOf("GET /trending") > -1 &&
+        eventsOrder.indexOf("GET /trending") < eventsOrder.indexOf("GET /:id"),
     );
 
     const caeOrder = getOrderedRoutePaths(caeReportsRoutes);

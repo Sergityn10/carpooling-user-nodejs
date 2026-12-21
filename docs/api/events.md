@@ -74,7 +74,7 @@ Endpoints para gestión de eventos de plataforma, eventos de servicio de empresa
 
 **URL:** `GET /api/events`
 
-**Autenticación:** No requerida.
+**Autenticación:** No requerida (lectura pública / modo invitado, ver [guest-mode.md](../guest-mode.md)). Las peticiones anónimas tienen límite por IP (`PUBLIC_RATE_LIMIT`).
 
 **Descripción:** Devuelve la lista unificada y paginada de todos los eventos futuros activos. Combina de forma transparente los eventos de plataforma (`platform_events`) y los eventos de servicio creados por organizaciones (`service_events`), normalizándolos con la misma estructura para que el frontend no requiera bifurcación de lógica.
 
@@ -171,7 +171,9 @@ Cuando se proporciona el parámetro `search`, se realiza una búsqueda insensibl
 - `GET /api/events/:id`
 - `GET /api/events/:id/details` (Alias explícito para vista de detalle)
 
-**Autenticación:** Opcional (`authorization.tryAuthenticate`). Si se proporciona token o cookie de sesión, identifica si el usuario es participante (`has_joined`) o si es el organizador/administrador (`is_organizer`).
+**Autenticación:** Opcional (`publicRead`). Si se proporciona token o cookie de sesión, identifica si el usuario es participante (`has_joined`) o si es el organizador/administrador (`is_organizer`).
+
+> **Visitantes sin sesión (modo invitado):** reciben el evento y `total_participants`, pero `participants` va vacío y `enterprise` no incluye `email` ni `phone`. Quién asiste a un evento es dato personal (RGPD art. 5.1.c).
 
 **Descripción:** Endpoint central para la pantalla de detalle de evento. Recupera las propiedades del evento (con soporte polimórfico en `platform_events` y fallback a `service_events`), la lista de participantes unidos (`participants`) con nombres descifrados mediante AES-256, y métricas para la organización.
 
@@ -267,7 +269,7 @@ Cuando se proporciona el parámetro `search`, se realiza una búsqueda insensibl
 
 **URL:** `GET /api/events/nearby`
 
-**Autenticación:** No requerida.
+**Autenticación:** No requerida (lectura pública / modo invitado, ver [guest-mode.md](../guest-mode.md)). Las peticiones anónimas tienen límite por IP (`PUBLIC_RATE_LIMIT`).
 
 **Descripción:** Búsqueda geoespacial de alto rendimiento que combina eventos de plataforma y eventos corporativos de servicio. Implementa una estrategia en **dos fases**:
 1. **Filtro espacial R-Tree (`MBRWithin`):** Utiliza los índices espaciales R-Tree (`idx_platform_events_location` y `idx_service_events_location`) con un *Bounding Box* en coordenadas WGS84 (SRID 4326), reduciendo drásticamente las filas escaneadas en MySQL 8.
@@ -617,7 +619,9 @@ Si no se encuentra en `platform_events`, se resuelve automáticamente sobre `ser
 
 **URL:** `GET /api/events/:id/participants`
 
-**Autenticación:** No requerida.
+**Autenticación:** No requerida (lectura pública / modo invitado, ver [guest-mode.md](../guest-mode.md)). Las peticiones anónimas tienen límite por IP (`PUBLIC_RATE_LIMIT`).
+
+> **Visitantes sin sesión:** solo reciben `total_participants`; `participants` va vacío.
 
 **Parámetros de URL:**
 - `id` — UUID del evento.
@@ -724,7 +728,7 @@ Si no se encuentra en `platform_events`, se resuelve automáticamente sobre `ser
 
 **URL:** `GET /api/tags`
 
-**Autenticación:** Requerida (`isLoged`).
+**Autenticación:** No requerida (lectura pública / modo invitado, ver [guest-mode.md](../guest-mode.md)). Las peticiones anónimas tienen límite por IP (`PUBLIC_RATE_LIMIT`).
 
 **Query params:**
 

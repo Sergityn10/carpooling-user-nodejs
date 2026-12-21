@@ -159,6 +159,7 @@ export async function findNearbyEvents({
       ) <= ${radiusMeters}
       AND COALESCE(se.end_at, se.start_at) >= NOW()
       AND se.status IN ('approved', 'requested')
+      AND se.visibility = 'PUBLIC'
       ${serviceSearchCondition}
   `;
 
@@ -196,6 +197,7 @@ export async function findNearbyEvents({
       ) <= ${radiusMeters}
       AND COALESCE(se.end_at, se.start_at) >= NOW()
       AND se.status IN ('approved', 'requested')
+      AND se.visibility = 'PUBLIC'
       ${serviceSearchCondition};
   `
     : null;
