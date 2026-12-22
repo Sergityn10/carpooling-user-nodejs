@@ -83,6 +83,8 @@ const ServiceEventSchemaCreate = z
     max_attendees: attendeesField,
     asistentes: attendeesField,
     visibility: visibilityField,
+    // Web del evento para activar el widget al crear (opcional; se valida en el controlador)
+    embedOrigins: z.string().max(1000).nullable().optional(),
   })
   .transform((data) => {
     const result = { ...data };
@@ -128,6 +130,7 @@ const ServiceEventSchemaCreate = z
       city: z.string().max(120).nullable().optional(),
       attendees_estimate: attendeesField,
       visibility: z.enum(["PUBLIC", "PRIVATE"]).default("PUBLIC"),
+      embedOrigins: z.string().max(1000).nullable().optional(),
     })
   );
 

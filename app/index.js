@@ -18,6 +18,7 @@ import { eventPredictionService } from "./services/eventPredictionService.js";
 import { autoCaptureService } from "./services/autoCaptureService.js";
 import webhookRoutes from "./routes/webhook.js";
 import apiRoutes from "./routes/index.js";
+import internalRoutes from "./routes/internal.js";
 
 dotenv.config();
 void env;
@@ -106,6 +107,9 @@ app.get("/health", (req, res) => {
 });
 
 app.get("/", (req, res) => res.sendFile(__dirname + "/pages/login.html"));
+
+// Rutas entre servicios (clave interna), fuera de /api y de su rate limit por IP
+app.use("/internal", internalRoutes);
 
 // Rutas modulares de la API
 app.use("/api", apiRoutes);
