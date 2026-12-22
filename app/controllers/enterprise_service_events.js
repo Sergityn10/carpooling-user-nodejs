@@ -12,6 +12,12 @@ import {
   generateUniqueJoinCode,
   generateUniqueSlug,
 } from "../services/eventVisibilityService.js";
+import {
+  MAX_EMBED_ORIGINS,
+  buildEmbedInfo,
+  generateEmbedToken,
+  normalizeEmbedOrigins,
+} from "../services/eventEmbedService.js";
 
 dotenv.config();
 
@@ -84,6 +90,26 @@ async function create(req, res) {
     }
   }
 
+  // Widget para la web del evento: si se indica la web al crear, queda activado.
+  // La clave se genera siempre para que el código esté listo en cuanto se active.
+  const { origins: embedOrigins, invalid: embedInvalid } = normalizeEmbedOrigins(
+    ev.embedOrigins ?? "",
+  );
+  if (embedInvalid.length > 0) {
+    return res.status(400).send({
+      status: "Error",
+      code: "EMBED_INVALID_ORIGIN",
+      message: `Dirección web no válida: ${embedInvalid.join(", ")}. Escribe solo el dominio (por ejemplo, miboda.com); debe usar https.`,
+    });
+  }
+  if (embedOrigins.length > MAX_EMBED_ORIGINS) {
+    return res.status(400).send({
+      status: "Error",
+      code: "EMBED_TOO_MANY_ORIGINS",
+      message: `Puedes indicar como máximo ${MAX_EMBED_ORIGINS} direcciones web.`,
+    });
+  }
+
   const visibility = ev.visibility || EVENT_VISIBILITY.PUBLIC;
   const slug = await generateUniqueSlug(title, start_at);
   const share_token = generateShareToken();
@@ -97,6 +123,9 @@ async function create(req, res) {
         slug,
         share_token,
         join_code,
+        embed_token: generateEmbedToken(),
+        embed_enabled: embedOrigins.length > 0,
+        embed_allowed_origins: embedOrigins.length ? embedOrigins.join(",") : null,
         title,
         description,
         start_at,
@@ -143,6 +172,7 @@ async function create(req, res) {
       startDate: created.start_at,
       endDate: created.end_at,
       share: buildShareInfo(created),
+      embed: buildEmbedInfo(created),
     };
 
     return res.status(201).send({

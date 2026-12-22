@@ -475,6 +475,12 @@ model ServiceEvent {
   share_token        String?            @unique @db.VarChar(64)
   // Código corto tecleable (8 caracteres, se muestra XXXX-XXXX). Mismo acceso que share_token
   join_code          String?            @unique @db.VarChar(12)
+  // Widget para insertar los viajes del evento en la web del organizador (/embed/e/:embed_token).
+  // Solo funciona activado y en los dominios de embed_allowed_origins (obligatorios para activarlo).
+  embed_enabled         Boolean         @default(false)
+  embed_token           String?         @unique @db.VarChar(64)
+  // Orígenes permitidos separados por comas, normalizados: https://web-del-evento.com
+  embed_allowed_origins String?         @db.Text
   created_at         DateTime           @default(now())
   updated_at         DateTime           @updatedAt
 

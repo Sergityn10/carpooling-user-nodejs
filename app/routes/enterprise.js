@@ -4,6 +4,7 @@ import { enterpriseAuthorization } from "../middlewares/enterpriseAuthorization.
 import { methods as enterpriseAuthentication } from "../controllers/enterprise_authentication.js";
 import { methods as enterprise } from "../controllers/enterprise.js";
 import { methods as enterpriseServiceEvents } from "../controllers/enterprise_service_events.js";
+import { methods as enterpriseServiceEventEmbed } from "../controllers/enterprise_service_event_embed.js";
 import { enterpriseMembers } from "../controllers/enterprise_members.js";
 import { methods as events } from "../controllers/events.js";
 
@@ -83,6 +84,22 @@ router.post(
   "/service-events/:id/regenerate-link",
   enterpriseAuthorization.isEnterpriseLoged,
   enterpriseServiceEvents.regenerateShareLink,
+);
+// Widget para insertar los viajes del evento en la web del organizador
+router.get(
+  "/service-events/:id/embed",
+  enterpriseAuthorization.isEnterpriseLoged,
+  enterpriseServiceEventEmbed.getEmbed,
+);
+router.patch(
+  "/service-events/:id/embed",
+  enterpriseAuthorization.isEnterpriseLoged,
+  enterpriseServiceEventEmbed.updateEmbed,
+);
+router.post(
+  "/service-events/:id/embed/regenerate",
+  enterpriseAuthorization.isEnterpriseLoged,
+  enterpriseServiceEventEmbed.regenerateEmbed,
 );
 router.patch(
   "/service-events/:id",

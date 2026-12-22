@@ -67,6 +67,9 @@ const EXPECTED_API_ENDPOINTS = [
   "GET /api/enterprise/service-events/:id/metrics",
   "GET /api/enterprise/service-events/:id/share",
   "POST /api/enterprise/service-events/:id/regenerate-link",
+  "GET /api/enterprise/service-events/:id/embed",
+  "PATCH /api/enterprise/service-events/:id/embed",
+  "POST /api/enterprise/service-events/:id/embed/regenerate",
   "PATCH /api/enterprise/service-events/:id",
   "DELETE /api/enterprise/service-events/:id",
   "GET /api/enterprise/invitations/validate",
@@ -353,7 +356,7 @@ describe("Estructura Modular de Rutas (app/routes/)", () => {
     await rabbitmq.close();
   });
 
-  it("debe registrar exactamente los 197 endpoints /api/* esperados sin duplicados ni omisiones", () => {
+  it("debe registrar exactamente los 200 endpoints /api/* esperados sin duplicados ni omisiones", () => {
     const actualRoutes = [
       ...extractRoutesFromRouter(webhookRoutes, "/api/webhook"),
       ...extractRoutesFromRouter(apiRoutes, "/api"),
@@ -381,7 +384,7 @@ describe("Estructura Modular de Rutas (app/routes/)", () => {
       [],
       `Se encontraron rutas inesperadas: ${unexpected.join(", ")}`,
     );
-    assert.equal(normalizedActual.length, 197);
+    assert.equal(normalizedActual.length, 200);
   });
 
   it("debe mantener las rutas estáticas antes que las parametrizadas en cada router", () => {
