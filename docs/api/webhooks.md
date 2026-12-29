@@ -33,10 +33,11 @@ El controlador maneja automáticamente los siguientes tipos de eventos:
 | `checkout.session.expired` | Marca sesiones expiradas |
 | `checkout.session.updated` | Actualiza sesiones modificadas |
 | `payment_intent.created` | Registra el payment intent en BD |
-| `payment_intent.updated` | Actualiza estado en reservas, recargas y transacciones |
+| `payment_intent.updated` / `payment_intent.amount_capturable_updated` | Actualiza estado en reservas, recargas y transacciones |
 | `payment_intent.succeeded` | **Importante:** Reparte el pago entre pagador, receptor y plataforma (comisión 15%). Crea transacciones de wallet para los 3 actores. |
-| `payment_intent.failed` | Marca reserva/recarga/transacción como fallida |
-| `payment_intent.canceled` | Marca payment intent y reserva como cancelados |
+| `payment_intent.payment_failed` | Tarjeta rechazada: guarda el motivo y abre una incidencia. No cancela la reserva, el pasajero puede reintentar |
+| `payment_intent.canceled` | Marca el pago como cancelado y avisa a trayectos |
+| `charge.refunded` | Solo reembolsos totales de pagos cobrados: revierte el monedero y avisa a trayectos |
 | `customer.created` / `customer.updated` | Sincroniza el `stripe_customer_account` en BD |
 | `customer.deleted` | (No implementado) |
 | `charge.succeeded` | (No implementado) |
@@ -84,6 +85,14 @@ Cuando se recibe un evento de payout de Stripe:
 2. Si ya está en estado final (`succeeded`, `failed`, `canceled`), ignora.
 3. Actualiza el estado en `wallet_payouts` y `wallet_transactions`.
 4. Si el payout falla o se cancela, reembolsa el saldo al monedero del usuario.
+
+---
+
+## Eventos que hay que activar en Stripe
+
+`checkout.session.completed`, `checkout.session.expired`, `payment_intent.created`, `payment_intent.amount_capturable_updated`, `payment_intent.succeeded`, `payment_intent.payment_failed`, `payment_intent.canceled`, `charge.refunded`, `account.updated`, `customer.updated` y `payout.*`.
+
+Si se pierde alguno, la conciliación periódica corrige el estado (ver [admin-payments.md](./admin-payments.md)).
 
 ---
 

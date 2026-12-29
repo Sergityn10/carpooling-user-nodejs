@@ -11,6 +11,15 @@ import {
   predictionEventsQuerySchema,
   uuidParamSchema,
 } from "../schemas/adminPredictions.js";
+import { adminPayments } from "../controllers/adminPayments.js";
+import {
+  paymentActionParamSchema,
+  paymentBlockBodySchema,
+  paymentIdParamSchema,
+  paymentsQuerySchema,
+  paymentsSummaryQuerySchema,
+  reasonBodySchema,
+} from "../schemas/adminPayments.js";
 
 const router = Router();
 
@@ -147,6 +156,47 @@ router.post(
   authorization.onlyAdmin,
   validateRequest(uuidParamSchema, "params"),
   adminPredictions.refreshEvent,
+);
+
+// --- Pagos de reservas e incidencias ---
+router.get(
+  "/payments",
+  authorization.onlyAdmin,
+  validateRequest(paymentsQuerySchema, "query"),
+  adminPayments.list,
+);
+router.get(
+  "/payments/summary",
+  authorization.onlyAdmin,
+  validateRequest(paymentsSummaryQuerySchema, "query"),
+  adminPayments.summary,
+);
+router.get(
+  "/payments/:id",
+  authorization.onlyAdmin,
+  validateRequest(paymentIdParamSchema, "params"),
+  adminPayments.detail,
+);
+router.post(
+  "/payments/:id/:action",
+  authorization.onlyAdmin,
+  validateRequest(paymentActionParamSchema, "params"),
+  validateRequest(reasonBodySchema),
+  adminPayments.action,
+);
+router.post(
+  "/payment-incidents/:id/dismiss",
+  authorization.onlyAdmin,
+  validateRequest(uuidParamSchema, "params"),
+  validateRequest(reasonBodySchema),
+  adminPayments.dismiss,
+);
+router.patch(
+  "/users/:id/payment-block",
+  authorization.onlyAdmin,
+  validateRequest(uuidParamSchema, "params"),
+  validateRequest(paymentBlockBodySchema),
+  adminPayments.block,
 );
 
 export default router;

@@ -8,6 +8,14 @@ import {
   getSafetyMarginHours,
 } from "../utils/stripeAuthWindow.js";
 import { runEscrowReleaseOnce } from "./reservaPaymentService.js";
+import {
+  INCIDENT_TYPES,
+  NO_CAPTURE_INCIDENT_TYPES,
+} from "../constants/payments.js";
+import {
+  hasActiveIncident,
+  openIncidentSafely,
+} from "./paymentIncidentsService.js";
 
 dotenv.config();
 
@@ -104,6 +112,14 @@ async function runAutoCaptureOnce({
         continue;
       }
 
+      // Reserva cancelada o pago duplicado: hay que devolverlo, no cobrarlo.
+      if (await hasActiveIncident(stripePI.id, NO_CAPTURE_INCIDENT_TYPES)) {
+        console.warn(
+          `[autoCaptureService] ${stripePI.id} no se captura: tiene una incidencia abierta.`,
+        );
+        continue;
+      }
+
       // La autorización está a punto de caducar: capturar ya.
       {
         console.log(
@@ -197,6 +213,12 @@ async function runAutoCaptureOnce({
         `[autoCaptureService] Error procesando captura de ${pi.stripe_payment_id}:`,
         err?.message ?? err,
       );
+      await openIncidentSafely({
+        paymentIntentId: pi.stripe_payment_id,
+        type: INCIDENT_TYPES.CAPTURE_FAILED,
+        error: err?.message ?? String(err),
+        idReserva: pi.id_reserva,
+      });
       results.errors.push({
         payment_intent_id: pi.stripe_payment_id,
         id_reserva: pi.id_reserva,

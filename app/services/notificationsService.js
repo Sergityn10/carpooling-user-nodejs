@@ -13,13 +13,21 @@ function generateServiceToken() {
   );
 }
 
+// El servicio de notificaciones rechaza (401) las llamadas sin esta clave.
+function serviceHeaders() {
+  return {
+    "Content-Type": "application/json",
+    "X-Service-Api-Key": process.env.INTERNAL_SERVICE_API_KEY || "",
+  };
+}
+
 // --- Emails ---
 
 async function sendEmail({ to, subject, html, text, cc, bcc, replyTo }) {
   try {
     const response = await fetch(`${NOTIFICATIONS_ORIGIN}/api/emails/send`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: serviceHeaders(),
       body: JSON.stringify({ to, subject, html, text, cc, bcc, replyTo }),
     });
     if (!response.ok) {
@@ -264,7 +272,7 @@ async function sendPushToUser({
   try {
     const response = await fetch(`${NOTIFICATIONS_ORIGIN}/api/push/send/user`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: serviceHeaders(),
       body: JSON.stringify({
         userId,
         title,

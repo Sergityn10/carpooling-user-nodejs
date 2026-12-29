@@ -5,9 +5,22 @@ import { eventBus } from "./eventBus.js";
 import rabbitmqConsumer from "../lib/rabbitmqConsumer.js";
 import {
   getReservaPaymentMode,
+  reservaCheckoutSessionOptions,
   reservaPaymentIntentOptions,
   reservaPaymentModeMetadata,
 } from "../services/reservaPaymentService.js";
+import { assertPaymentsAllowed } from "./paymentAccessService.js";
+
+async function rejectIfPaymentsBlocked(userId, idReserva) {
+  try {
+    await assertPaymentsAllowed(userId);
+    return false;
+  } catch (error) {
+    if (error?.errorCode !== "PAYMENTS_BLOCKED") throw error;
+    await eventBus.paymentIntentFailed(null, String(idReserva), "payments_blocked");
+    return true;
+  }
+}
 
 dotenv.config();
 
@@ -100,6 +113,7 @@ async function handleReservaPaymentRequired(event) {
     await eventBus.paymentIntentFailed(null, String(id_reserva), "sender_user_not_found");
     return;
   }
+  if (await rejectIfPaymentsBlocked(user_id, id_reserva)) return;
 
   // Si el usuario no dispone de cuenta cliente en Stripe, se crea automáticamente
   if (!sender.stripe_customer_account) {
@@ -255,6 +269,7 @@ async function handleReservaPaymentRequired(event) {
   try {
     checkout_session = await stripe.checkout.sessions.create({
       customer: sender.stripe_customer_account,
+      ...reservaCheckoutSessionOptions(reservaPayment),
       line_items: [
         {
           price_data: {
@@ -475,6 +490,7 @@ async function handleReservaPaymentResume(event) {
     await eventBus.paymentIntentFailed(null, String(id_reserva), "sender_user_not_found");
     return;
   }
+  if (await rejectIfPaymentsBlocked(user_id, id_reserva)) return;
 
   if (!sender.stripe_customer_account) {
     try {
@@ -563,6 +579,7 @@ async function handleReservaPaymentResume(event) {
   try {
     checkout_session = await stripe.checkout.sessions.create({
       customer: sender.stripe_customer_account,
+      ...reservaCheckoutSessionOptions(reservaPayment),
       line_items: [
         {
           price_data: {

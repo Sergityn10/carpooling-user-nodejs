@@ -238,6 +238,29 @@ async function getTripAsService(travelId) {
   return getTripById(String(travelId), generateServiceToken());
 }
 
+/** Reserva con su trayecto. Requiere el token de un admin. Null si no se puede leer. */
+async function getReservaAsAdmin(reservaId, adminToken) {
+  if (!reservaId || !adminToken) return null;
+  try {
+    const response = await fetch(
+      `${TRAYECTOS_ORIGIN}/api/admin/reservas/${encodeURIComponent(reservaId)}`,
+      {
+        headers: { Authorization: `Bearer ${adminToken}` },
+        signal: AbortSignal.timeout(8000),
+      },
+    );
+    if (!response.ok) return null;
+    const body = await response.json();
+    return body?.data ?? null;
+  } catch (error) {
+    console.error(
+      "[trayectosService] getReservaAsAdmin error:",
+      error?.message ?? error,
+    );
+    return null;
+  }
+}
+
 async function getTripDate(travelId) {
   if (!travelId) return null;
   const trip = await getTripAsService(travelId);
@@ -495,6 +518,7 @@ async function getDriverStats(userId, userToken) {
 
 export const trayectosService = {
   getTripDate,
+  getReservaAsAdmin,
   getTripAsService,
   updateReservaStatus,
   confirmReservaSuccess,

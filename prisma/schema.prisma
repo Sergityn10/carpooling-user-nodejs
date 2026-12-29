@@ -506,6 +506,10 @@ model PaymentIntent {
   client_secret       String?  @db.VarChar(500)
   checkout_session_id String?  @unique @db.VarChar(255)
   id_reserva          String?  @db.VarChar(255)
+  payer_user_id       String?  @db.VarChar(36)
+  recipient_user_id   String?  @db.VarChar(36)
+  id_trayecto         String?  @db.VarChar(36)
+  failure_reason      String?  @db.VarChar(500)
   created_at          DateTime @default(now())
   updated_at          DateTime @updatedAt
 
@@ -514,7 +518,58 @@ model PaymentIntent {
 
   @@index([id_reserva])
   @@index([sender_account])
+  @@index([payer_user_id])
+  @@index([recipient_user_id])
+  @@index([id_trayecto])
   @@map("payment_intents")
+}
+
+/// Pago que necesita atención de administración (ver constants/payments.js).
+/// Sin claves foráneas a propósito: la deuda debe sobrevivir al borrado de una
+/// cuenta, y la incidencia puede llegar antes que el pago.
+model PaymentIncident {
+  id                           String    @id @default(uuid()) @db.VarChar(36)
+  payment_intent_id            String    @db.VarChar(255)
+  type                         String    @db.VarChar(40)
+  status                       String    @default("open") @db.VarChar(20)
+  id_reserva                   String?   @db.VarChar(255)
+  id_trayecto                  String?   @db.VarChar(36)
+  payer_user_id                String?   @db.VarChar(36)
+  recipient_user_id            String?   @db.VarChar(36)
+  amount                       Int       @default(0)
+  currency                     String    @default("eur") @db.VarChar(10)
+  last_error                   String?   @db.VarChar(500)
+  recovery_checkout_session_id String?   @db.VarChar(255)
+  recovery_payment_intent_id   String?   @db.VarChar(255)
+  resolution_note              String?   @db.VarChar(500)
+  resolved_at                  DateTime?
+  created_at                   DateTime  @default(now())
+  updated_at                   DateTime  @updatedAt
+
+  @@unique([payment_intent_id, type])
+  @@index([status, created_at])
+  @@index([payer_user_id])
+  @@index([id_reserva])
+  @@map("payment_incidents")
+}
+
+/// Auditoría de lo que hace cada admin con el dinero. Nunca se borra.
+model PaymentAdminAction {
+  id                String   @id @default(uuid()) @db.VarChar(36)
+  admin_id          String   @db.VarChar(36)
+  action            String   @db.VarChar(40)
+  payment_intent_id String?  @db.VarChar(255)
+  incident_id       String?  @db.VarChar(36)
+  target_user_id    String?  @db.VarChar(36)
+  reason            String   @db.VarChar(500)
+  result            String   @default("started") @db.VarChar(20)
+  detail            String?  @db.VarChar(500)
+  created_at        DateTime @default(now())
+  updated_at        DateTime @updatedAt
+
+  @@index([payment_intent_id])
+  @@index([target_user_id])
+  @@map("payment_admin_actions")
 }
 
 model WalletAccount {
@@ -545,6 +600,8 @@ model WalletConfig {
   min_recharge_cents    Int      @default(100)
   max_recharge_cents    Int      @default(500000)
   max_daily_payout_cents Int     @default(100000)
+  /// Motivo del bloqueo cuando payments_enabled = false
+  payments_block_reason String?  @db.VarChar(500)
   updated_by            String?  @db.VarChar(36)
   created_at            DateTime @default(now())
   updated_at            DateTime @updatedAt

@@ -202,6 +202,7 @@ Se emite cuando se crea un Payment Intent de Stripe.
 | `currency`          | `string`         | Moneda (ej. `eur`)                                                                 |
 | `state`             | `string`         | Estado inicial (`requires_payment_method`, etc.)                                   |
 | `mapped_status`     | `string \| null` | Estado mapeado para la reserva (`completed` o `pending`, solo si hay `id_reserva`) |
+| `payment_status`    | `string \| null` | `authorized` (retenido) o `captured` (cobrado). `completed` NO significa cobrado   |
 | `id_reserva`        | `string \| null` | ID de la reserva asociada (si aplica)                                              |
 
 **Controladores que lo emiten:** `webhook.js` (`handleCheckoutSessionCompleted`, `handlePaymentIntentCreated`)
@@ -246,7 +247,7 @@ Se emite cuando un Payment Intent se captura con éxito y hay una reserva asocia
 
 ### `payment_intent.failed`
 
-Se emite cuando un Payment Intent falla.
+Se emite cuando no se puede crear el pago de una reserva (p. ej. `payments_blocked`). Una tarjeta rechazada no lo emite: el pasajero puede reintentar.
 
 | Campo               | Tipo             | Descripción                                 |
 | ------------------- | ---------------- | ------------------------------------------- |
@@ -254,21 +255,21 @@ Se emite cuando un Payment Intent falla.
 | `id_reserva`        | `string \| null` | ID de la reserva asociada                   |
 | `mapped_status`     | `string \| null` | Estado mapeado para la reserva (`canceled`) |
 
-**Controladores que lo emiten:** `webhook.js` (`handlePaymentIntentFailed`)
+**Controladores que lo emiten:** `paymentEventHandler.js`
 
 ---
 
 ### `payment_intent.canceled`
 
-Se emite cuando un Payment Intent se cancela.
+Se emite cuando un pago se cancela sin cobrarse o se reembolsa. Trayectos cancela la reserva solo si el viaje no ha empezado; si ya se hizo, la mantiene como impagada.
 
 | Campo               | Tipo             | Descripción                                 |
 | ------------------- | ---------------- | ------------------------------------------- |
 | `payment_intent_id` | `string`         | ID del Stripe Payment Intent                |
 | `id_reserva`        | `string \| null` | ID de la reserva asociada                   |
-| `mapped_status`     | `string \| null` | Estado mapeado para la reserva (`canceled`) |
+| `mapped_status`     | `string \| null` | Estado mapeado para la reserva (`canceled` o `refunded`) |
 
-**Controladores que lo emiten:** `webhook.js` (`handlePaymentIntentCanceled`)
+**Controladores que lo emiten:** `webhook.js` (`handlePaymentIntentCanceled`, `settleRefundedPayment`)
 
 ---
 
@@ -296,6 +297,7 @@ Se emite cuando una Checkout Session de Stripe expira sin completarse. El micros
 | Campo           | Tipo             | Descripción                                 |
 | --------------- | ---------------- | ------------------------------------------- |
 | `id_reserva`    | `string \| null` | ID de la reserva asociada                   |
+| `checkout_session_id` | `string \| null` | Sesión caducada. Si la reserva ya tiene otra, se ignora |
 | `mapped_status` | `string`         | Estado mapeado para la reserva (`canceled`) |
 
 **Controladores que lo emiten:** `webhook.js` (`handleCheckoutSessionExpired`)
@@ -472,6 +474,14 @@ Cuando se recibe este evento, se crea una Stripe Checkout Session con el Payment
 ### `reserva.payment.resume`
 
 Cuando se recibe este evento, se crea una nueva Checkout Session para retomar el pago de una reserva pendiente. Se emite `payment.checkout.created` como respuesta.
+
+### `reserva.payment.issue`
+
+Problema con el cobro de una reserva. Abre una incidencia para administración. Campos: `type` (`authorization_expired`, `capture_failed`, `charged_reservation_canceled`, `duplicate_payment`), `id_reserva`, `id_trayecto`, `user_id`, `payment_intent_id`, `error`.
+
+### `reserva.payment.release`
+
+El viaje ha terminado y el pago está en custodia: se transfiere su parte al conductor. Campos: `id_reserva`, `payment_intent_id`.
 
 ---
 

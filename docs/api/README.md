@@ -16,6 +16,7 @@ Documentación de los endpoints de la API REST del backend de carpooling para us
 | [cars.md](./cars.md) | Coches | `/api/cars` | CRUD de coches de usuarios |
 | [telegram_info.md](./telegram_info.md) | Info de Telegram | `/api/telegram-info` | CRUD de información de Telegram, creación masiva |
 | [payment.md](./payment.md) | Pagos y Stripe | `/api/payment` | Stripe Connect, clientes, monedero, payment intents, payouts, recargas |
+| [admin-payments.md](./admin-payments.md) | Gestión de pagos (admin) | `/api/admin/payments` | Pagos fallidos, incidencias, reembolsos, enlaces de recobro y bloqueo |
 | [webhooks.md](./webhooks.md) | Webhooks | `/api/webhook` | Recepción y procesamiento de eventos de Stripe |
 | [routines.md](./routines.md) | Disponibilidad semanal | `/api/routines` | CRUD de rutinas/disponibilidad semanal de transporte |
 
