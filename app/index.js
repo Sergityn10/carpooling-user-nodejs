@@ -16,6 +16,8 @@ import { eventAlertsListener } from "./listeners/eventAlertsListener.js";
 import { predictionListener } from "./listeners/predictionListener.js";
 import { eventPredictionService } from "./services/eventPredictionService.js";
 import { autoCaptureService } from "./services/autoCaptureService.js";
+import { paymentReconciliationService } from "./services/paymentReconciliationService.js";
+import { paymentIssueListener } from "./listeners/paymentIssueListener.js";
 import webhookRoutes from "./routes/webhook.js";
 import apiRoutes from "./routes/index.js";
 import internalRoutes from "./routes/internal.js";
@@ -148,7 +150,15 @@ if (process.env.NODE_ENV !== "test") {
     );
   });
 
+  paymentIssueListener.start().catch((err) => {
+    console.error(
+      "[index] Failed to start payment issue listener:",
+      err?.message ?? err,
+    );
+  });
+
   autoCaptureService.startAutoCaptureJob();
+  paymentReconciliationService.startReconciliationJob();
   eventPredictionService.startPredictionRefreshJob();
 }
 

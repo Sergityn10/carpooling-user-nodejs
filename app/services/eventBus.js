@@ -131,9 +131,12 @@ async function paymentIntentCreated(
   state,
   idReserva,
   mappedStatus,
+  // "authorized" (retenido) o "captured" (cobrado)
+  paymentStatus,
 ) {
   const payload = {
     payment_intent_id: paymentIntentId,
+    payment_status: paymentStatus ?? null,
     amount,
     currency,
     state,
@@ -235,9 +238,10 @@ async function payoutUpdated(stripePayoutId, status, userId, amount, currency) {
   });
 }
 
-async function checkoutSessionExpired(idReserva) {
+async function checkoutSessionExpired(idReserva, checkoutSessionId) {
   await rabbitmq.publish("checkout_session.expired", {
     id_reserva: idReserva ?? null,
+    checkout_session_id: checkoutSessionId ?? null,
     mapped_status: "canceled",
   });
 }

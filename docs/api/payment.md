@@ -286,9 +286,16 @@ Endpoints para gestión de pagos, cuentas Stripe Connect, clientes Stripe, moned
   "message": "Cash balance retrieved successfully",
   "cashBalance": { ... },
   "availableAmount": "150.00",
-  "pendingAmount": "50.00"
+  "pendingAmount": "50.00",
+  "accumulatedAmount": "480.00"
 }
 ```
+
+| Campo | Significado |
+|---|---|
+| `availableAmount` | Saldo en Stripe que ya se puede retirar |
+| `pendingAmount` | Cobrado, pero Stripe aún no lo ha liberado |
+| `accumulatedAmount` | Total ganado como conductor, menos reembolsos. No baja al retirar. No es saldo retirable |
 
 **Errores:**
 - `404` — No tiene cuenta Stripe.
@@ -559,7 +566,7 @@ El `amount` recibido es el **precio neto** (en céntimos), que ya incluye el mar
 
 **Autenticación:** Requerida (`isLoged`).
 
-**Descripción:** Captura un Payment Intent que estaba en retención manual, cobrando el pago al cliente.
+**Descripción:** Captura un Payment Intent que estaba en retención manual, cobrando el pago al cliente. Solo el pagador o un admin (`403` en otro caso). Es idempotente: si ya estaba cobrado responde `200`.
 
 **Entrada (body JSON):**
 ```json
@@ -588,7 +595,7 @@ El `amount` recibido es el **precio neto** (en céntimos), que ya incluye el mar
 
 **Autenticación:** Requerida (`isLoged`).
 
-**Descripción:** Captura todos los Payment Intents pendientes (`requires_capture`) de las reservas asociadas a un trayecto. Consulta al microservicio de trayectos para obtener las reservas del trayecto, busca los Payment Intents en BD, y captura cada uno en Stripe. Debe llamarse cuando el trayecto se finaliza.
+**Descripción:** Captura todos los Payment Intents pendientes (`requires_capture`) de las reservas asociadas a un trayecto. Consulta al microservicio de trayectos para obtener las reservas del trayecto, busca los Payment Intents en BD, y captura cada uno en Stripe. Debe llamarse cuando el trayecto se finaliza. Solo el conductor del trayecto o un admin.
 
 **Entrada (body JSON):**
 ```json
@@ -625,6 +632,8 @@ El `amount` recibido es el **precio neto** (en céntimos), que ya incluye el mar
 
 **Errores:**
 - `400` — Falta `id_trayecto`.
+- `403` — No es el conductor del trayecto.
+- `409 TRIP_NOT_FINISHED` — El trayecto no está finalizado.
 - `502` — No se pudieron obtener las reservas del microservicio de trayectos.
 
 ---
@@ -635,7 +644,7 @@ El `amount` recibido es el **precio neto** (en céntimos), que ya incluye el mar
 
 **Autenticación:** Requerida (`isLoged`).
 
-**Descripción:** Cancela un Payment Intent. Verifica el estado actual: si ya está cancelado, lo confirma en BD; si ya fue capturado, devuelve error. Actualiza el estado en BD.
+**Descripción:** Cancela un Payment Intent. Verifica el estado actual: si ya está cancelado, lo confirma en BD; si ya fue capturado, lo reembolsa por completo. Solo el pagador, el conductor o un admin.
 
 **Entrada (body JSON):**
 ```json
@@ -657,8 +666,8 @@ El `amount` recibido es el **precio neto** (en céntimos), que ya incluye el mar
 
 **Errores:**
 - `400` — Falta `paymentIntentId` o no se pudo cancelar.
+- `403` — El pago no es del usuario.
 - `404` — Payment Intent no encontrado.
-- `409` — El pago ya fue realizado y no se puede cancelar.
 
 ---
 

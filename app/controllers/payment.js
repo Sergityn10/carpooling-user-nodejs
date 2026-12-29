@@ -13,12 +13,19 @@ import parseUTCDate from "../utils/parseUTCDate.js";
 import { cacheService } from "../services/cacheService.js";
 import {
   getReservaPaymentMode,
+  reservaCheckoutSessionOptions,
   reservaPaymentIntentOptions,
   reservaPaymentModeMetadata,
-  releaseEscrowPayment,
+  releaseEscrowOrReport,
   refundReservaPayment,
   isEscrowPaymentIntent,
 } from "../services/reservaPaymentService.js";
+import {
+  assertPaymentsAllowed,
+  isAdminUser,
+  paymentRole,
+} from "../services/paymentAccessService.js";
+import { getDriverEarningsCents } from "../services/paymentLedgerService.js";
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
 
 const STRIPE_PERCENT = parseFloat(process.env.STRIPE_FEE_PERCENT ?? "0.015");
@@ -141,8 +148,13 @@ const createCheckoutPaymentIntent = catchAsync(async (req, res, next) => {
   const metadata = req.body.metadata || {};
   const paymentMode = req.body.payment_mode || "reserva";
   const id_reserva = idReservaBody || metadata?.id_reserva || null;
+  // ms-trayectos envía trayecto_id. Sin el viaje no se sabe su fecha y el pago
+  // iría siempre a custodia, sin liberarse nunca al conductor.
   const trayectoIdRaw =
-    req.body?.id_trayecto ?? req.body?.metadata?.id_trayecto ?? null;
+    req.body?.id_trayecto ??
+    req.body?.trayecto_id ??
+    req.body?.metadata?.id_trayecto ??
+    null;
   const trayectoId = trayectoIdRaw != null ? String(trayectoIdRaw) : null;
 
   if (!recipient_user_id) {
@@ -165,6 +177,7 @@ const createCheckoutPaymentIntent = catchAsync(async (req, res, next) => {
   if (!sender) {
     return next(new AppError("Sender user not found", 404, "USER_NOT_FOUND"));
   }
+  await assertPaymentsAllowed(user.id);
 
   if (!sender.stripe_customer_account) {
     return next(
@@ -252,6 +265,7 @@ const createCheckoutPaymentIntent = catchAsync(async (req, res, next) => {
 
   const checkout_session = await stripe.checkout.sessions.create({
     customer: sender.stripe_customer_account,
+    ...reservaCheckoutSessionOptions(reservaPayment),
     line_items: [
       {
         price_data: {
@@ -346,6 +360,7 @@ const createCheckoutPaymentIntent = catchAsync(async (req, res, next) => {
 
   return res.status(200).send({
     ...checkout_session,
+    checkout_session_id: checkout_session.id,
     pricing,
   });
 });
@@ -357,6 +372,7 @@ const resumeCheckoutPaymentIntent = catchAsync(async (req, res, next) => {
   if (!id_reserva) {
     return next(new AppError("Missing id_reserva", 400, "VALIDATION_ERROR"));
   }
+  await assertPaymentsAllowed(user.id);
 
   const dbPaymentIntent = await prisma.paymentIntent.findFirst({
     where: { id_reserva: String(id_reserva) },
@@ -459,6 +475,7 @@ const resumeCheckoutPaymentIntent = catchAsync(async (req, res, next) => {
 
   const checkout_session = await stripe.checkout.sessions.create({
     customer: sender.stripe_customer_account,
+    ...reservaCheckoutSessionOptions(reservaPayment),
     line_items: [
       {
         price_data: {
@@ -1172,12 +1189,17 @@ const getCashBalance = catchAsync(async (req, res, next) => {
     req.headers?.["cache-control"] === "no-cache";
   const cacheKey = `stripe:balance:${userId || stripe_account}`;
 
+  // Sale de la BD local, así que no se guarda en caché: siempre está al día.
+  const accumulatedAmount = (
+    (userId ? await getDriverEarningsCents(userId) : 0) / 100
+  ).toFixed(2);
+
   // 1. Comprobar caché si no es refresco forzado
   if (!isForceRefresh) {
     const cached = await cacheService.get(cacheKey);
     if (cached) {
       res.set("Cache-Control", "private, max-age=30");
-      return res.status(200).json(JSON.parse(cached));
+      return res.status(200).json({ ...JSON.parse(cached), accumulatedAmount });
     }
   }
 
@@ -1215,7 +1237,7 @@ const getCashBalance = catchAsync(async (req, res, next) => {
 
   // 4. Cabecera HTTP de caché privada (30 segundos)
   res.set("Cache-Control", "private, max-age=30");
-  return res.status(200).json(responsePayload);
+  return res.status(200).json({ ...responsePayload, accumulatedAmount });
 });
 
 const getWalletBalance = catchAsync(async (req, res, next) => {
@@ -1448,7 +1470,24 @@ const capturePaymentIntent = catchAsync(async (req, res, next) => {
       new AppError("Payment intent id is required", 400, "VALIDATION_ERROR"),
     );
   }
-  const paymentIntent = await stripe.paymentIntents.capture(paymentIntentId);
+  let paymentIntent = await stripe.paymentIntents.retrieve(paymentIntentId, {
+    expand: ["latest_charge"],
+  });
+  // El conductor no puede cobrar por su cuenta antes de terminar el viaje.
+  if (!["payer", "admin"].includes(paymentRole(paymentIntent, req.user))) {
+    return next(
+      new AppError("No tienes permiso sobre este pago", 403, "FORBIDDEN"),
+    );
+  }
+
+  if (paymentIntent.status === "succeeded") {
+    // Ya cobrado (custodia o reintento): solo falta pagar al conductor.
+    if (isEscrowPaymentIntent(paymentIntent)) {
+      await releaseEscrowOrReport(paymentIntent.id);
+    }
+  } else {
+    paymentIntent = await stripe.paymentIntents.capture(paymentIntentId);
+  }
   return res.status(200).send({
     status: "Success",
     message: "Payment intent captured successfully",
@@ -1470,6 +1509,31 @@ const captureTripPayments = catchAsync(async (req, res, next) => {
   const bearerToken = req.headers.authorization?.split(" ")[1];
   const cookieToken = req.cookies?.access_token;
   const userToken = bearerToken || cookieToken;
+
+  if (!isAdminUser(req.user)) {
+    const trip = await trayectosService.getTripById(
+      String(trayectoId),
+      userToken,
+    );
+    if (!trip || String(trip.conductor_id ?? "") !== String(req.user.id)) {
+      return next(
+        new AppError(
+          "Solo el conductor puede cobrar este trayecto",
+          403,
+          "FORBIDDEN",
+        ),
+      );
+    }
+    if (String(trip.status ?? "").toLowerCase() !== "finalizado") {
+      return next(
+        new AppError(
+          "El trayecto todavía no está finalizado",
+          409,
+          "TRIP_NOT_FINISHED",
+        ),
+      );
+    }
+  }
 
   let reservas;
   try {
@@ -1545,7 +1609,7 @@ const captureTripPayments = catchAsync(async (req, res, next) => {
       // Reserva cobrada en custodia: el viaje ha terminado, se transfiere
       // la parte del conductor.
       if (stripePI.status === "succeeded" && isEscrowPaymentIntent(stripePI)) {
-        const release = await releaseEscrowPayment(stripePI);
+        const release = await releaseEscrowOrReport(stripePI.id);
         if (release.released || release.reason === "already_released") {
           captured.push({
             payment_intent_id: pi.stripe_payment_id,
@@ -1683,15 +1747,19 @@ const cancelPaymentIntent = catchAsync(async (req, res, next) => {
       new AppError("Payment intent not found", 404, "PAYMENT_INTENT_NOT_FOUND"),
     );
   }
+  if (!paymentRole(current, req.user)) {
+    return next(
+      new AppError("No tienes permiso sobre este pago", 403, "FORBIDDEN"),
+    );
+  }
 
+  // Importación diferida: webhook.js abre la conexión a RabbitMQ al cargarse.
+  const { handlePaymentIntentCanceled, settleRefundedPayment } = await import(
+    "./webhook.js"
+  );
   const currentStatus = String(current?.status ?? "");
   if (currentStatus === "canceled") {
-    try {
-      await prisma.paymentIntent.update({
-        where: { stripe_payment_id: paymentIntentId },
-        data: { state: "canceled" },
-      });
-    } catch (_) {}
+    await handlePaymentIntentCanceled({ object: current });
 
     return res.status(200).send({
       status: "Success",
@@ -1709,21 +1777,7 @@ const cancelPaymentIntent = catchAsync(async (req, res, next) => {
       // Custodia: reembolso simple (y revierte la transferencia si ya se liberó).
       const refund = await refundReservaPayment(current);
 
-      await prisma.paymentIntent.update({
-        where: { stripe_payment_id: paymentIntentId },
-        data: { state: "refunded" },
-      });
-
-      const idReserva =
-        current.metadata?.id_reserva ?? current.metadata?.idReserva ?? null;
-      if (idReserva) {
-        const { eventBus } = await import("../services/eventBus.js");
-        await eventBus.paymentIntentCanceled(
-          paymentIntentId,
-          String(idReserva),
-          "refunded",
-        );
-      }
+      await settleRefundedPayment(current);
 
       return res.status(200).send({
         status: "Success",
@@ -1762,12 +1816,7 @@ const cancelPaymentIntent = catchAsync(async (req, res, next) => {
     );
   }
 
-  try {
-    await prisma.paymentIntent.update({
-      where: { stripe_payment_id: paymentIntentId },
-      data: { state: String(canceled?.status ?? "canceled") },
-    });
-  } catch (_) {}
+  await handlePaymentIntentCanceled({ object: canceled });
 
   return res.status(200).send({
     status: "Success",
@@ -2542,6 +2591,7 @@ const getPaymentIntentCheckoutLink = catchAsync(async (req, res, next) => {
 
   const newCheckoutSession = await stripe.checkout.sessions.create({
     customer: sender.stripe_customer_account,
+    ...reservaCheckoutSessionOptions(reservaPayment),
     line_items: [
       {
         price_data: {

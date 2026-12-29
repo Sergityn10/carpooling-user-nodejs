@@ -9,6 +9,12 @@ import {
   shouldUseEscrow,
   isEscrowDueForRelease,
 } from "../utils/stripeAuthWindow.js";
+import { INCIDENT_TYPES } from "../constants/payments.js";
+import {
+  openIncidentSafely,
+  resolveIncidents,
+} from "./paymentIncidentsService.js";
+import { lockPaymentIntent } from "./paymentLedgerService.js";
 
 dotenv.config();
 
@@ -65,10 +71,24 @@ export function reservaPaymentIntentOptions({
   return {
     application_fee_amount: pricing.application_fee_cents,
     capture_method: "manual",
+    transfer_data: { destination: destinationAccount },
+  };
+}
+
+/**
+ * Parámetros de la sesión de Checkout según el modo. Van en la raíz de la
+ * sesión: Stripe rechaza payment_method_options dentro de payment_intent_data.
+ *
+ * Las autorizaciones extendidas son opcionales: si Stripe no las ha habilitado
+ * en la cuenta, pedirlas hace fallar el checkout ("not eligible for the
+ * requested card features"), incluso con "if_available".
+ */
+export function reservaCheckoutSessionOptions({ escrow }) {
+  if (escrow || process.env.STRIPE_EXTENDED_AUTHORIZATION !== "true") return {};
+  return {
     payment_method_options: {
       card: { request_extended_authorization: "if_available" },
     },
-    transfer_data: { destination: destinationAccount },
   };
 }
 
@@ -125,6 +145,7 @@ async function recordReleaseInWallet({
   }
 
   await prisma.$transaction(async (tx) => {
+    await lockPaymentIntent(tx, paymentIntentId);
     for (const entry of entries) {
       if (!entry.userId) continue;
       const already = await tx.walletTransaction.findFirst({
@@ -244,6 +265,16 @@ export async function releaseEscrowPayment(paymentIntentOrId) {
       escrow_released_at: new Date().toISOString(),
     },
   });
+  await resolveIncidents({
+    paymentIntentId: paymentIntent.id,
+    types: [INCIDENT_TYPES.DRIVER_TRANSFER_FAILED],
+    note: `Transferido al conductor (${transfer.id})`,
+  }).catch((err) =>
+    console.error(
+      "[reservaPaymentService] Error cerrando la incidencia:",
+      err?.message ?? err,
+    ),
+  );
 
   let receiverUserId = metadata.recipient_user_id || null;
   if (!receiverUserId) {
@@ -297,7 +328,7 @@ export async function releaseEscrowPayment(paymentIntentOrId) {
         timestamp: new Date().toISOString(),
       });
       notificationsService
-        ?.sendPushNotification?.({
+        ?.sendPushToUser?.({
           userId: receiverUserId,
           title: "¡Ingreso recibido!",
           body: `Has recibido ${(driverAmountCents / 100).toFixed(2)}€ por tu trayecto.`,
@@ -349,7 +380,36 @@ export async function refundReservaPayment(paymentIntent, { reason } = {}) {
   );
 }
 
+/**
+ * Libera la custodia y, si no puede, abre una incidencia: el pasajero ya pagó y
+ * el conductor está sin cobrar.
+ */
+export async function releaseEscrowOrReport(paymentIntentId) {
+  // Motivos en los que no hay nada pendiente con el conductor.
+  const settled = ["already_released", "not_escrow", "refunded"];
+  try {
+    const release = await releaseEscrowPayment(paymentIntentId);
+    if (!release.released && !settled.includes(release.reason)) {
+      await openIncidentSafely({
+        paymentIntentId,
+        type: INCIDENT_TYPES.DRIVER_TRANSFER_FAILED,
+        error: release.reason,
+      });
+    }
+    return release;
+  } catch (error) {
+    await openIncidentSafely({
+      paymentIntentId,
+      type: INCIDENT_TYPES.DRIVER_TRANSFER_FAILED,
+      error: error?.message ?? String(error),
+    });
+    throw error;
+  }
+}
+
 const ESCROW_SEARCH_LOOKBACK_DAYS = 180;
+// Una custodia sin fecha de viaje no se libera sola: se avisa pasado este plazo.
+const UNKNOWN_TRIP_DATE_ALERT_DAYS = 7;
 
 /**
  * Libera automáticamente las reservas en custodia cuyo viaje ya pasó
@@ -367,7 +427,25 @@ export async function runEscrowReleaseOnce() {
     query: `status:'succeeded' AND metadata['escrow']:'true' AND created>${since}`,
     limit: 100,
   })) {
-    if (isEscrowDueForRelease(pi)) due.push(pi);
+    if (isEscrowDueForRelease(pi)) {
+      due.push(pi);
+    } else if (
+      !pi.metadata?.trip_date &&
+      !pi.metadata?.escrow_transfer_id &&
+      Date.now() - pi.created * 1000 >
+        UNKNOWN_TRIP_DATE_ALERT_DAYS * 24 * 60 * 60 * 1000
+    ) {
+      const charge = pi.latest_charge
+        ? await stripe.charges.retrieve(String(pi.latest_charge))
+        : null;
+      if (charge && !charge.refunded) {
+        await openIncidentSafely({
+          paymentIntentId: pi.id,
+          type: INCIDENT_TYPES.DRIVER_TRANSFER_FAILED,
+          error: "Cobrado en custodia sin fecha de viaje: no se transfiere solo",
+        });
+      }
+    }
   }
 
   for (const pi of due) {
@@ -381,7 +459,7 @@ export async function runEscrowReleaseOnce() {
           continue;
         }
       }
-      const release = await releaseEscrowPayment(pi.id);
+      const release = await releaseEscrowOrReport(pi.id);
       (release.released ? results.released : results.skipped).push({
         payment_intent_id: pi.id,
         id_reserva: idReserva,

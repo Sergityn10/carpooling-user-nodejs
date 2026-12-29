@@ -132,7 +132,11 @@ router.post(
   authorization.isLoged,
   payment.captureTripPayments,
 );
-router.post("/auto-capture-expiring", payment.triggerAutoCapture);
+router.post(
+  "/auto-capture-expiring",
+  authorization.onlyAdmin,
+  payment.triggerAutoCapture,
+);
 router.post(
   "/payment-intent/cancel",
   authorization.isLoged,

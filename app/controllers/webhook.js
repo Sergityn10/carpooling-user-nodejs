@@ -4,6 +4,18 @@ import { eventBus } from "../services/eventBus.js";
 import { sseManager } from "../services/sseManager.js";
 import { notificationsService } from "../services/notificationsService.js";
 import { cacheService } from "../services/cacheService.js";
+import { INCIDENT_TYPES } from "../constants/payments.js";
+import {
+  openIncidentSafely,
+  partiesFromPaymentIntent,
+  reopenExpiredRecovery,
+  resolveIncidents,
+  resolveRecovery,
+} from "../services/paymentIncidentsService.js";
+import {
+  lockPaymentIntent,
+  reversePaymentInWallet,
+} from "../services/paymentLedgerService.js";
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
 
 const STRIPE_PERCENT = parseFloat(process.env.STRIPE_FEE_PERCENT ?? "0.015");
@@ -229,8 +241,8 @@ async function handleStripeEvent(req, res) {
   if (jsonData.type === "payment_intent.succeeded") {
     await handlePaymentIntentSucceeded(jsonData.data);
   }
-  if (jsonData.type === "payment_intent.failed") {
-    await handlePaymentIntentFailed(jsonData.data);
+  if (jsonData.type === "payment_intent.payment_failed") {
+    await handlePaymentIntentPaymentFailed(jsonData.data);
   }
   if (jsonData.type === "payment_intent.canceled") {
     await handlePaymentIntentCanceled(jsonData.data);
@@ -258,6 +270,9 @@ async function handleStripeEvent(req, res) {
     if (dest) {
       await cacheService.invalidateBalance({ stripeAccountId: dest });
     }
+  }
+  if (jsonData.type === "charge.refunded") {
+    await handleChargeRefunded(jsonData.data);
   }
   if (jsonData.type === "balance.available") {
     const accountId = jsonData.account || jsonData.data?.object?.account;
@@ -436,6 +451,77 @@ async function handlePayoutEvent(stripeEvent) {
     throw error;
   }
 }
+/**
+ * sender_account es clave foránea de accounts: si la cuenta no está registrada
+ * aquí, se omite en lugar de perder el pago entero.
+ */
+async function knownAccount(stripeAccountId) {
+  if (!stripeAccountId) return undefined;
+  const account = await prisma.account.findUnique({
+    where: { stripe_account_id: String(stripeAccountId) },
+    select: { stripe_account_id: true },
+  });
+  return account?.stripe_account_id;
+}
+
+/**
+ * Crea o completa la fila local de un PaymentIntent. No toca `state` si ya
+ * existe: un evento atrasado haría retroceder el pago.
+ */
+export async function upsertPaymentIntentRow(paymentIntent) {
+  const metadata = paymentIntent.metadata ?? {};
+  const destination =
+    paymentIntent.transfer_data?.destination?.id ??
+    paymentIntent.transfer_data?.destination ??
+    (metadata.destination_account || null);
+  const optional = {
+    description: paymentIntent.description || undefined,
+    destination_account: destination || undefined,
+    sender_account: await knownAccount(metadata.sender_account),
+    client_secret: paymentIntent.client_secret || undefined,
+    id_reserva: metadata.id_reserva || undefined,
+    ...partiesFromPaymentIntent(paymentIntent),
+  };
+  // La columna amount es Int y el resto del código guarda céntimos.
+  const amount = Math.round(Number(paymentIntent.amount ?? 0));
+  const currency = String(paymentIntent.currency ?? "eur").toLowerCase();
+
+  return prisma.paymentIntent.upsert({
+    where: { stripe_payment_id: paymentIntent.id },
+    create: {
+      stripe_payment_id: paymentIntent.id,
+      amount,
+      currency,
+      state: String(paymentIntent.status ?? "pending"),
+      ...optional,
+    },
+    update: { amount, currency, ...optional },
+  });
+}
+
+/** Estado de cobro que entiende trayectos, o null si aún no hay dinero. */
+export function reservaPaymentStatus(stripeStatus) {
+  if (stripeStatus === "requires_capture") return "authorized";
+  if (stripeStatus === "succeeded") return "captured";
+  return null;
+}
+
+/** Avisa a trayectos de que el pasajero ya ha pagado (retenido o cobrado). */
+export async function publishReservaPaymentStatus(paymentIntent) {
+  const idReserva = paymentIntent.metadata?.id_reserva;
+  const paymentStatus = reservaPaymentStatus(paymentIntent.status);
+  if (!idReserva || !paymentStatus) return;
+  await eventBus.paymentIntentCreated(
+    paymentIntent.id,
+    null,
+    null,
+    "checkout_completed",
+    idReserva,
+    "completed",
+    paymentStatus,
+  );
+}
+
 async function handlePaymentIntentCreated(jsonData) {
   const paymentIntent = jsonData.object;
   console.log("[webhook] payment_intent.created received:", {
@@ -459,11 +545,6 @@ async function handlePaymentIntentCreated(jsonData) {
   const amountEuros = amount / 100; // el evento a trayectos sigue en euros
   const currency = String(paymentIntent?.currency ?? "eur").toLowerCase();
   const state = String(paymentIntent?.status ?? "pending");
-  const clientSecret = paymentIntent?.client_secret ?? null;
-
-  const destinationAccount = paymentIntent?.transfer_data?.destination ?? null;
-  const senderAccount = paymentIntent?.metadata?.sender_account ?? null;
-  const description = paymentIntent?.description ?? null;
   const id_reserva = paymentIntent?.metadata?.id_reserva ?? null;
 
   if (id_reserva) {
@@ -503,43 +584,36 @@ async function handlePaymentIntentCreated(jsonData) {
     );
   }
 
-  await prisma.paymentIntent.upsert({
-    where: { stripe_payment_id: stripePaymentIntentId },
-    create: {
-      stripe_payment_id: stripePaymentIntentId,
-      amount,
-      currency,
-      description,
-      destination_account: destinationAccount,
-      sender_account: senderAccount,
-      state,
-      client_secret: clientSecret,
-      id_reserva,
-    },
-    update: {
-      amount,
-      currency,
-      description: description ?? undefined,
-      destination_account: destinationAccount ?? undefined,
-      sender_account: senderAccount ?? undefined,
-      // No se actualiza state: si este evento llega después de
-      // amount_capturable_updated / checkout.session.completed, haría
-      // retroceder el pago a requires_payment_method.
-      client_secret: clientSecret ?? undefined,
-      id_reserva: id_reserva ?? undefined,
-    },
+  await upsertPaymentIntentRow(paymentIntent);
+}
+
+/** El pasajero reintentó y esta vez el dinero quedó retenido. */
+export async function resolveRejectedCard(paymentIntentId) {
+  await prisma.paymentIntent.updateMany({
+    where: { stripe_payment_id: paymentIntentId, state: "requires_capture" },
+    data: { failure_reason: null },
+  });
+  await resolveIncidents({
+    paymentIntentId,
+    types: [INCIDENT_TYPES.PAYMENT_FAILED],
+    note: "El pasajero pagó en un segundo intento",
   });
 }
 
 async function handlePaymentIntentUpdated(jsonData) {
   const paymentIntent = jsonData.object;
 
-  try {
-    await prisma.paymentIntent.update({
-      where: { stripe_payment_id: paymentIntent.id },
-      data: { state: String(paymentIntent.status) },
-    });
-  } catch (_) {}
+  await prisma.paymentIntent.updateMany({
+    where: {
+      stripe_payment_id: paymentIntent.id,
+      // Un evento atrasado no hace retroceder un pago ya terminado.
+      state: { notIn: ["succeeded", "canceled", "refunded"] },
+    },
+    data: { state: String(paymentIntent.status) },
+  });
+  if (paymentIntent.status === "requires_capture") {
+    await resolveRejectedCard(paymentIntent.id);
+  }
 
   await prisma.walletRecharge.updateMany({
     where: { stripe_payment_intent_id: paymentIntent.id },
@@ -551,7 +625,7 @@ async function handlePaymentIntentUpdated(jsonData) {
     data: { stripe_payment_status: paymentIntent.status },
   });
 }
-async function handlePaymentIntentSucceeded(jsonData) {
+export async function handlePaymentIntentSucceeded(jsonData) {
   const paymentIntent = jsonData.object;
   console.log("[webhook] payment_intent.succeeded received:", {
     payment_intent_id: paymentIntent?.id,
@@ -562,16 +636,24 @@ async function handlePaymentIntentSucceeded(jsonData) {
     metadata: paymentIntent?.metadata,
   });
 
-  try {
-    await prisma.paymentIntent.update({
-      where: { stripe_payment_id: paymentIntent.id },
-      data: { state: String(paymentIntent.status) },
-    });
-    console.log("[webhook] PaymentIntent updated in DB:", {
-      stripe_payment_id: paymentIntent.id,
-      state: paymentIntent.status,
-    });
-  } catch (_) {}
+  const row = await upsertPaymentIntentRow(paymentIntent);
+  if (row.state === "refunded") {
+    console.log("[webhook] payment_intent.succeeded atrasado: ya reembolsado");
+    return;
+  }
+  await prisma.paymentIntent.update({
+    where: { stripe_payment_id: paymentIntent.id },
+    data: { state: String(paymentIntent.status), failure_reason: null },
+  });
+  await resolveIncidents({
+    paymentIntentId: paymentIntent.id,
+    types: [INCIDENT_TYPES.CAPTURE_FAILED, INCIDENT_TYPES.PAYMENT_FAILED],
+    note: "Cobrado en Stripe",
+  });
+  await resolveRecovery({
+    incidentId: paymentIntent.metadata?.recovery_incident_id,
+    recoveryPaymentIntentId: paymentIntent.id,
+  });
 
   let id_reserva = paymentIntent?.metadata?.id_reserva;
   if (!id_reserva) {
@@ -755,7 +837,11 @@ async function handlePaymentIntentSucceeded(jsonData) {
       );
     }
 
+    let firstTime = false;
     await prisma.$transaction(async (tx) => {
+      firstTime = false;
+      await lockPaymentIntent(tx, stripePaymentIntentId);
+
       const ensureWalletAccount = async (userId) => {
         await tx.walletAccount.upsert({
           where: { user_id_currency: { user_id: userId, currency } },
@@ -794,6 +880,7 @@ async function handlePaymentIntentSucceeded(jsonData) {
         if (already) {
           return;
         }
+        firstTime = true;
 
         const acc = await ensureWalletAccount(userId);
         const balanceBefore = Number(acc.balance ?? 0);
@@ -890,15 +977,16 @@ async function handlePaymentIntentSucceeded(jsonData) {
       console.error("[webhook] Error enviando actualización SSE:", sseErr?.message ?? sseErr);
     }
 
-    // Notificación push para dispositivos con app cerrada / segundo plano
+    // Notificación push para dispositivos con app cerrada / segundo plano. Solo la
+    // primera vez: Stripe reenvía eventos y la conciliación los repite.
     try {
-      if (notificationsService?.sendPushNotification) {
-        if (!isEscrow) notificationsService.sendPushNotification({
+      if (firstTime) {
+        if (!isEscrow) notificationsService.sendPushToUser({
           userId: receiverUserId,
           title: "¡Ingreso recibido!",
           body: `Has recibido ${(netAmountCents / 100).toFixed(2)}€ por tu trayecto.`,
         }).catch(() => {});
-        notificationsService.sendPushNotification({
+        notificationsService.sendPushToUser({
           userId: payerUserId,
           title: "Pago confirmado",
           body: `Pago de ${(grossAmountCents / 100).toFixed(2)}€ confirmado para tu reserva.`,
@@ -936,70 +1024,121 @@ async function handlePaymentIntentSucceeded(jsonData) {
     throw error;
   }
 }
-async function handlePaymentIntentFailed(jsonData) {
+
+/**
+ * Tarjeta rechazada. No cancela la reserva: el pasajero puede reintentar en la
+ * misma sesión. Si no paga, la cancelará la caducidad del checkout.
+ */
+async function handlePaymentIntentPaymentFailed(jsonData) {
   const paymentIntent = jsonData.object;
+  const reason =
+    paymentIntent.last_payment_error?.message ??
+    paymentIntent.last_payment_error?.code ??
+    "Pago rechazado";
 
-  try {
-    await prisma.paymentIntent.update({
-      where: { stripe_payment_id: paymentIntent.id },
-      data: { state: String(paymentIntent.status) },
-    });
-  } catch (_) {}
-
-  let id_reserva = paymentIntent?.metadata?.id_reserva;
-  if (!id_reserva) {
-    const piRow = await prisma.paymentIntent.findUnique({
-      where: { stripe_payment_id: paymentIntent.id },
-      select: { id_reserva: true },
-    });
-    id_reserva = piRow?.id_reserva;
-  }
-  if (id_reserva) {
-    await eventBus.paymentIntentFailed(
-      paymentIntent.id,
-      id_reserva,
-      "canceled",
-    );
-  } else {
-    await eventBus.paymentIntentFailed(paymentIntent.id, id_reserva);
-  }
-
-  await prisma.walletRecharge.updateMany({
-    where: { stripe_payment_intent_id: paymentIntent.id },
-    data: { status: status[3], stripe_payment_status: paymentIntent.status },
+  await upsertPaymentIntentRow(paymentIntent);
+  const { count } = await prisma.paymentIntent.updateMany({
+    where: {
+      stripe_payment_id: paymentIntent.id,
+      // Un rechazo atrasado no hace retroceder un pago que ya salió adelante.
+      state: { notIn: ADVANCED_PI_STATES },
+    },
+    data: {
+      state: String(paymentIntent.status),
+      failure_reason: String(reason).slice(0, 500),
+    },
   });
-
-  await prisma.walletTransaction.updateMany({
-    where: { stripe_payment_intent_id: paymentIntent.id },
-    data: { status: status[3], stripe_payment_status: paymentIntent.status },
-  });
+  // En un recobro la deuda ya tiene su propia incidencia abierta.
+  if (
+    count > 0 &&
+    paymentIntent.metadata?.id_reserva &&
+    !paymentIntent.metadata?.recovery_incident_id
+  ) {
+    await openIncidentSafely({
+      paymentIntentId: paymentIntent.id,
+      type: INCIDENT_TYPES.PAYMENT_FAILED,
+      error: reason,
+    });
+  }
 }
-async function handlePaymentIntentCanceled(jsonData) {
+
+export async function handlePaymentIntentCanceled(jsonData) {
   const paymentIntent = jsonData.object;
 
-  await prisma.paymentIntent.updateMany({
+  const row = await upsertPaymentIntentRow(paymentIntent);
+  await prisma.paymentIntent.update({
     where: { stripe_payment_id: paymentIntent.id },
-    data: { state: paymentIntent.status },
+    data: {
+      state: String(paymentIntent.status),
+      failure_reason:
+        paymentIntent.cancellation_reason ?? row.failure_reason ?? undefined,
+    },
   });
 
-  let id_reserva = paymentIntent?.metadata?.id_reserva;
-  if (!id_reserva) {
-    const piRow = await prisma.paymentIntent.findUnique({
-      where: { stripe_payment_id: paymentIntent.id },
-      select: { id_reserva: true },
-    });
-    id_reserva = piRow?.id_reserva;
-  }
-  if (id_reserva) {
+  // Ya no hay dinero que cobrar ni devolver. Si el viaje se hizo, trayectos
+  // avisa y se abre authorization_expired.
+  await resolveIncidents({
+    paymentIntentId: paymentIntent.id,
+    types: [
+      INCIDENT_TYPES.PAYMENT_FAILED,
+      INCIDENT_TYPES.CAPTURE_FAILED,
+      INCIDENT_TYPES.CHARGED_RESERVATION_CANCELED,
+      INCIDENT_TYPES.DUPLICATE_PAYMENT,
+    ],
+    note: "El pago se canceló sin llegar a cobrarse",
+  });
+
+  const id_reserva = paymentIntent?.metadata?.id_reserva || row.id_reserva;
+  await eventBus.paymentIntentCanceled(
+    paymentIntent.id,
+    id_reserva,
+    id_reserva ? "canceled" : undefined,
+  );
+}
+
+async function handleChargeRefunded(jsonData) {
+  const charge = jsonData?.object;
+  // Los reembolsos parciales no cambian el estado de la reserva.
+  if (!charge?.refunded || !charge.payment_intent) return;
+  // Al anular una retención, Stripe también marca el cargo como reembolsado.
+  if (!charge.captured) return;
+  const paymentIntentId = charge.payment_intent?.id ?? charge.payment_intent;
+  await settleRefundedPayment(
+    await stripe.paymentIntents.retrieve(paymentIntentId),
+  );
+}
+
+/** Refleja un reembolso total en la BD, el monedero y trayectos. Idempotente. */
+export async function settleRefundedPayment(paymentIntent) {
+  const row = await upsertPaymentIntentRow(paymentIntent);
+  await prisma.paymentIntent.update({
+    where: { stripe_payment_id: paymentIntent.id },
+    data: { state: "refunded" },
+  });
+  await reversePaymentInWallet(paymentIntent.id);
+  await resolveIncidents({
+    paymentIntentId: paymentIntent.id,
+    types: [
+      INCIDENT_TYPES.CHARGED_RESERVATION_CANCELED,
+      INCIDENT_TYPES.DUPLICATE_PAYMENT,
+      INCIDENT_TYPES.DRIVER_TRANSFER_FAILED,
+      INCIDENT_TYPES.CAPTURE_FAILED,
+    ],
+    note: "Reembolsado al pasajero",
+  });
+  await cacheService.invalidateBalance({
+    userId: row.recipient_user_id,
+    stripeAccountId: row.destination_account,
+  });
+  if (row.id_reserva) {
     await eventBus.paymentIntentCanceled(
       paymentIntent.id,
-      id_reserva,
-      "canceled",
+      row.id_reserva,
+      "refunded",
     );
-  } else {
-    await eventBus.paymentIntentCanceled(paymentIntent.id, id_reserva);
   }
 }
+
 async function handleCustomerUpdated(jsonData) {
   const customer = jsonData.object;
   const userId =
@@ -1091,14 +1230,20 @@ async function handleCheckoutSessionCompleted(stripeEvent) {
       console.log(
         "[webhook] checkout.session.completed: publishing paymentIntentCreated event",
       );
-      await eventBus.paymentIntentCreated(
-        paymentIntentId,
-        null,
-        null,
-        "checkout_completed",
-        id_reserva,
-        "completed",
-      );
+      const stripeStatus = checkout_session?.payment_intent?.status ?? null;
+      // Con métodos asíncronos el checkout termina antes que el pago: la reserva
+      // se confirma cuando el dinero está retenido o cobrado.
+      if (!stripeStatus || reservaPaymentStatus(stripeStatus)) {
+        await eventBus.paymentIntentCreated(
+          paymentIntentId,
+          null,
+          null,
+          "checkout_completed",
+          id_reserva,
+          "completed",
+          reservaPaymentStatus(stripeStatus) ?? undefined,
+        );
+      }
       console.log(
         "[webhook] checkout.session.completed: event published successfully",
       );
@@ -1167,10 +1312,17 @@ async function syncReservaPaymentIntentRow(checkoutSession, paymentIntentId) {
     where: { stripe_payment_id: paymentIntentId },
     select: { state: true },
   });
+  // El estado real distingue "retenido" de "cobrado"; checkout_completed solo se
+  // usa si Stripe no lo ha devuelto.
+  const stripeStatus = checkoutSession?.payment_intent?.status ?? null;
+  const newState = stripeStatus ?? "checkout_completed";
   const keepState =
-    existing && ADVANCED_PI_STATES.includes(existing.state)
+    existing &&
+    ADVANCED_PI_STATES.includes(existing.state) &&
+    existing.state !== "checkout_completed"
       ? existing.state
-      : "checkout_completed";
+      : newState;
+  const parties = partiesFromPaymentIntent({ metadata });
 
   await prisma.paymentIntent.upsert({
     where: { stripe_payment_id: paymentIntentId },
@@ -1179,13 +1331,15 @@ async function syncReservaPaymentIntentRow(checkoutSession, paymentIntentId) {
       amount: Math.round(Number(checkoutSession?.amount_total ?? 0)),
       currency: String(checkoutSession?.currency ?? "eur").toLowerCase(),
       destination_account: metadata.destination_account || null,
-      sender_account: metadata.sender_account || null,
-      state: "checkout_completed",
+      sender_account: await knownAccount(metadata.sender_account),
+      state: newState,
       checkout_session_id: sessionId,
       id_reserva: metadata.id_reserva ? String(metadata.id_reserva) : null,
+      ...parties,
     },
     update: {
       state: keepState,
+      ...parties,
       checkout_session_id: sessionId ?? undefined,
       id_reserva: metadata.id_reserva ? String(metadata.id_reserva) : undefined,
     },
@@ -1195,8 +1349,13 @@ async function syncReservaPaymentIntentRow(checkoutSession, paymentIntentId) {
 async function handleCheckoutSessionExpired(jsonData) {
   const session = jsonData?.object;
   const id_reserva = session?.metadata?.id_reserva;
+  if (session?.metadata?.type === "reserva_recovery") {
+    // Enlace de recobro sin pagar: la reserva no cambia, la deuda sigue abierta.
+    await reopenExpiredRecovery(session.id);
+    return;
+  }
   if (id_reserva) {
-    await eventBus.checkoutSessionExpired(id_reserva);
+    await eventBus.checkoutSessionExpired(id_reserva, session.id);
   }
 }
 async function handleAccountUpdated(jsonData) {

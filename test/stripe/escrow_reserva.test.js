@@ -5,6 +5,7 @@ import {
   isEscrowDueForRelease,
 } from "../../app/utils/stripeAuthWindow.js";
 import {
+  reservaCheckoutSessionOptions,
   reservaPaymentIntentOptions,
   reservaPaymentModeMetadata,
   isEscrowPaymentIntent,
@@ -38,7 +39,7 @@ describe("Reservas con antelación: custodia vs preautorización", () => {
     assert.equal(opts.application_fee_amount, undefined);
   });
 
-  it("preautorización: destination charge con captura manual", () => {
+  it("preautorización: destination charge con captura manual", (t) => {
     const opts = reservaPaymentIntentOptions({
       pricing,
       destinationAccount: "acct_driver",
@@ -48,6 +49,19 @@ describe("Reservas con antelación: custodia vs preautorización", () => {
     assert.equal(opts.capture_method, "manual");
     assert.deepEqual(opts.transfer_data, { destination: "acct_driver" });
     assert.equal(opts.application_fee_amount, 350);
+    // Stripe rechaza este parámetro dentro de payment_intent_data.
+    assert.equal(opts.payment_method_options, undefined);
+    // Solo se piden si la cuenta de Stripe las tiene habilitadas.
+    delete process.env.STRIPE_EXTENDED_AUTHORIZATION;
+    assert.deepEqual(reservaCheckoutSessionOptions({ escrow: false }), {});
+    process.env.STRIPE_EXTENDED_AUTHORIZATION = "true";
+    t.after(() => delete process.env.STRIPE_EXTENDED_AUTHORIZATION);
+    assert.equal(
+      reservaCheckoutSessionOptions({ escrow: false }).payment_method_options.card
+        .request_extended_authorization,
+      "if_available",
+    );
+    assert.deepEqual(reservaCheckoutSessionOptions({ escrow: true }), {});
   });
 
   it("marca el modo en metadata", () => {
